@@ -1373,7 +1373,7 @@ class ClipboardTransport:
         merged = self._merge(mine, {})
         landed = False
         text_in = None
-        for _ in range(PUBLISH_TRIES):
+        for _attempt in range(PUBLISH_TRIES):
             # Содержимое перечитывается прямо перед сборкой текста, а не
             # берётся из памяти: окно между «увидели чужую ячейку» и «записали
             # свою» должно быть минимальным, иначе параллельная запись
@@ -1410,7 +1410,8 @@ class ClipboardTransport:
                 self._meter_out = 0
                 return
             from . import app as _app
-            _app.trace("gate-clip-publish-write", peer=self.peer_id, length=len(merged))
+            _app.trace("gate-clip-publish-write", peer=self.peer_id, length=len(merged),
+                      attempt=_attempt)
             self._store.write(merged)
             self._note_local_write(merged)
             if text_in == self._human_released_text:
@@ -1419,7 +1420,17 @@ class ClipboardTransport:
             # Редирект иногда оставляет в слоте предыдущий снимок. Пока своей
             # новой ячейки не видно, пишем тот же номер ещё раз: новый номер
             # был бы для собеседника вторым кадром.
-            if self._cell_visible(head):
+            #
+            # Трассировка self-verification-ретрая (fileshake_confirmation_
+            # win32_tracing_28nov.md, 28.11.2026): рабочая гипотеза о том, что
+            # именно эта быстрая повторная запись мешает редиректу донести
+            # ПЕРВУЮ запись до собеседника — тот же класс бага, что уже
+            # подтверждён в G6 (cancel_nudge()), но здесь источник повтора —
+            # не внешний nudge-таймер, а сама эта проверка.
+            visible = self._cell_visible(head)
+            _app.trace("gate-clip-cell-visible", peer=self.peer_id, attempt=_attempt,
+                      visible=visible)
+            if visible:
                 break
         else:
             if not landed and not self._write_held() and not self._refuse_human(text_in):
