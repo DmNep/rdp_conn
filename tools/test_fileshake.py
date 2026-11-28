@@ -133,7 +133,7 @@ def do_report():
     offer = receiver.wait_offer(5.0)
     if offer is not None:
         receiver.accept()
-        receiver.report_done(expected)
+        receiver.report_done(expected, retry_s=0)  # симулированный слот, гонки с OLE нет
 
 
 thread = threading.Thread(target=do_report)
@@ -176,14 +176,14 @@ sender, receiver = pair()
 # sender.wait_result() это "чужой", не "свой", кадр — как и было бы на
 # живом стенде.
 stale_hs = Handshake(receiver.transport)
-stale_hs.report_done([("stale.bin", 1, "00" * 32)])  # кадр с OP_DONE уже лежит в слоте
+stale_hs.report_done([("stale.bin", 1, "00" * 32)], retry_s=0)  # кадр с OP_DONE уже лежит в слоте
 
 
 def do_report_7():
     offer = receiver.wait_offer(5.0)
     if offer is not None:
         receiver.accept()
-        receiver.report_done(expected)
+        receiver.report_done(expected, retry_s=0)  # симулированный слот, гонки с OLE нет
 
 
 paths7 = make_files([100, 200])

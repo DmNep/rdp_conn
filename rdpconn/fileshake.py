@@ -71,6 +71,20 @@ ASSUMED_BPS = 5_000_000
 # 27.11.2026), даже у маленького файла с estimate_s≈0.
 _READ_SUSPEND_FLOOR_S = 10.0
 
+# report_done() повторяет отправку FILE_DONE это время (fileshake_file_
+# done_root_cause_29nov.md, живой фикс 29.11.2026): отправитель "слепнет"
+# на _READ_SUSPEND_FLOOR_S сразу после публикации файла, и буфер в это
+# окно продолжает меняться сам по себе (обслуживание FileContents-
+# реквестов редиректором, +12 seq за 10 "слепых" секунд в живом прогоне) —
+# единственная запись FILE_DONE, попавшая в это окно, стирается раньше,
+# чем отправитель успевает её прочитать. Текстовый канал сам по себе
+# надёжен (подтверждено отдельно, 10/10 живых прогонов) — повтор почти
+# наверняка попадёт мимо окна коллизии хотя бы один раз. Запас (12 с)
+# чуть больше _READ_SUSPEND_FLOOR_S (10 с), не меньше: именно это окно и
+# нужно перекрыть.
+_DONE_RETRY_S = 12.0
+_DONE_RETRY_INTERVAL_S = 1.5
+
 
 class HandshakeError(Exception):
     """Рукопожатие не состоялось: таймаут или явный отказ собеседника."""
@@ -255,16 +269,35 @@ class Handshake:
         # Best-effort: не дойдёт — отправитель и так увидит отказ по таймауту ready_timeout.
         self._send(OP_FAIL, reason.encode("utf-8", "replace")[:config.MAX_PAYLOAD - _HEAD])
 
-    def report_done(self, results: list[tuple[str, int, str]]) -> None:
+    def report_done(self, results: list[tuple[str, int, str]], *,
+                    retry_s: float = _DONE_RETRY_S,
+                    retry_interval: float = _DONE_RETRY_INTERVAL_S) -> None:
+        """Отправить FILE_DONE, повторяя retry_s секунд (см. _DONE_RETRY_S):
+        без обратной связи от отправителя ("дошло/не дошло") получатель не
+        может узнать, попала ли ОДНА запись в окно коллизии с ещё не
+        затихшей файловой OLE-передачей — поэтому шлёт несколько, полагаясь
+        на то, что `_send()`/история ячеек делают повтор идемпотентным для
+        `wait_result()` на той стороне (сверка `nonce`, выход по первому же
+        принятому OP_DONE). retry_s=0 — отправить один раз, без повтора
+        (офлайн-тесты на симулированном слоте: там нет ни RDP, ни гонки с
+        OLE, которую нужно переждать)."""
         body = json.dumps({"f": results}, ensure_ascii=False).encode("utf-8")
         if len(body) > config.MAX_PAYLOAD - _HEAD:
             # Отчёт не влез (длинные имена/много файлов) — отправитель должен
             # узнать хотя бы, что что-то не так, а не ждать молча до таймаута.
             self.report_fail(f"{len(results)} файлов принято, отчёт не влез в кадр")
             return
-        fail = self._send(OP_DONE, body)
-        if fail is not None:
-            app.warn(f"?? FILE_DONE не ушёл: {fail}")
+        deadline = time.monotonic() + retry_s
+        attempt = 0
+        while True:
+            fail = self._send(OP_DONE, body)
+            if fail is not None:
+                app.warn(f"?? FILE_DONE не ушёл (попытка {attempt + 1}): {fail}")
+            attempt += 1
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(retry_interval, left))
 
     def report_fail(self, reason: str) -> None:
         self._send(OP_FAIL, reason.encode("utf-8", "replace")[:config.MAX_PAYLOAD - _HEAD])
@@ -342,12 +375,16 @@ def send_files(transport, paths: list[str | Path], *, chunk: int = 524288,
 def recv_files(transport, out_dir: str | Path, *, offer_timeout: float | None = None,
               chunk_override: int | None = None,
               file_timeout_margin: float = 30.0,
-              pause: bool = False) -> list[tuple[str, int, str]] | None:
+              pause: bool = False,
+              done_retry_s: float = _DONE_RETRY_S) -> list[tuple[str, int, str]] | None:
     """Полный цикл получателя: ждать offer -> ready -> recv -> done/fail.
 
     None — offer_timeout истёк, никто ничего не предлагал (не ошибка, а
     пустой результат: вызывающий решает, повторить ожидание или нет).
     pause — см. send_files(), тот же смысл для приёмной стороны.
+    done_retry_s — см. Handshake.report_done(); 0 только для офлайн-тестов
+    на симулированном слоте, где нет реальной гонки с OLE, которую нужно
+    переждать.
     """
     hs = Handshake(transport)
     offer = hs.wait_offer(offer_timeout)
@@ -355,12 +392,14 @@ def recv_files(transport, out_dir: str | Path, *, offer_timeout: float | None = 
         return None
     hs.accept()
     return _receive_body(hs, transport, offer, out_dir, chunk_override=chunk_override,
-                         file_timeout_margin=file_timeout_margin, pause=pause)
+                         file_timeout_margin=file_timeout_margin, pause=pause,
+                         done_retry_s=done_retry_s)
 
 
 def _receive_body(hs: Handshake, transport, offer: Offer, out_dir: str | Path, *,
                   chunk_override: int | None = None, file_timeout_margin: float = 30.0,
-                  pause: bool = False) -> list[tuple[str, int, str]]:
+                  pause: bool = False,
+                  done_retry_s: float = _DONE_RETRY_S) -> list[tuple[str, int, str]]:
     """Общий хвост recv_files() после accept(): скачать, посчитать sha256, отчитаться.
 
     Вынесено отдельно, чтобы DropWatcher мог войти сюда уже имея решённый
@@ -389,7 +428,7 @@ def _receive_body(hs: Handshake, transport, offer: Offer, out_dir: str | Path, *
     except Exception as exc:
         hs.report_fail(str(exc))
         raise
-    hs.report_done(results)
+    hs.report_done(results, retry_s=done_retry_s)
     return results
 
 
@@ -408,7 +447,8 @@ class DropWatcher:
     """
 
     def __init__(self, transport, drop_dir: str | Path, *, chunk: int = 524288,
-                outbox_retry_s: float = 60.0) -> None:
+                outbox_retry_s: float = 60.0,
+                done_retry_s: float = _DONE_RETRY_S) -> None:
         self.transport = transport
         drop = Path(drop_dir)
         self.inbox = drop / "in"
@@ -416,6 +456,7 @@ class DropWatcher:
         self.sent = self.outbox / "sent"
         self.chunk = chunk
         self.outbox_retry_s = outbox_retry_s
+        self.done_retry_s = done_retry_s
         self._outbox_fail_until = 0.0
 
     def tick(self, raw: bytes | None) -> None:
@@ -444,7 +485,8 @@ class DropWatcher:
         hs.accept()
         self.inbox.mkdir(parents=True, exist_ok=True)
         try:
-            results = _receive_body(hs, self.transport, offer, str(self.inbox), pause=True)
+            results = _receive_body(hs, self.transport, offer, str(self.inbox), pause=True,
+                                    done_retry_s=self.done_retry_s)
         except Exception as exc:
             app.warn(f"!! приём файла (drop) не удался: {exc}")
             return

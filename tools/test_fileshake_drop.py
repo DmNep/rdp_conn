@@ -107,7 +107,7 @@ fileclip.wait_for_new_file = fake_wait_for_new_file
 fileclip.list_clipboard_files = fake_list_clipboard_files
 fileclip.recv_file = fake_recv_file
 try:
-    receiver = DropWatcher(b, Path(inbox_dir) / "drop")
+    receiver = DropWatcher(b, Path(inbox_dir) / "drop", done_retry_s=0)  # симулированный слот
     hs = Handshake(a)
     # Кадр оффера собираем напрямую: offer() сам читает размер файла с диска,
     # а здесь важно только содержимое JSON, не настоящий файл на стороне A.
@@ -154,7 +154,8 @@ try:
         result["offer"] = offer
         if offer is not None:
             hs.accept()
-            hs.report_done([(name, size, "deadbeef") for name, size in offer.files])
+            hs.report_done([(name, size, "deadbeef") for name, size in offer.files],
+                           retry_s=0)  # симулированный слот, гонки с OLE нет
 
     thread = threading.Thread(target=peer)
     thread.start()
