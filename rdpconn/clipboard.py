@@ -1177,7 +1177,21 @@ class ClipboardTransport:
                     continue
                 from . import app as _app
                 if text is None:
-                    _app.trace("gate-clip-read-none", peer=self.peer_id, seq=seq)
+                    # Диагностика F1-находки 28.11.2026: seq() сдвинулся, но
+                    # CF_UNICODETEXT недоступен — непонятно, что именно сейчас
+                    # лежит в буфере вместо текста (чужой OLE-файл ещё не
+                    # сошёл? сам редирект не донёс смену формата?). Формат
+                    # перечисляется только когда трассировка и так включена
+                    # (os.environ напрямую, не через app.trace — иначе
+                    # OpenClipboard/EnumClipboardFormats звался бы на каждый
+                    # read-none и вне живой диагностики, см. докстринг
+                    # fileclip._list_current_formats()).
+                    formats = None
+                    if os.environ.get("RDPCONN_TRACE"):
+                        from . import fileclip as _fileclip
+                        formats = _fileclip._list_current_formats()
+                    _app.trace("gate-clip-read-none", peer=self.peer_id, seq=seq,
+                               formats=formats)
                 else:
                     _app.trace("gate-clip-read-ok", peer=self.peer_id, seq=seq,
                                length=len(text), head=text[:60], dup=(text == self._last_text))
