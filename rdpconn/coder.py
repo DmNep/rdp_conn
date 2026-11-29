@@ -70,7 +70,8 @@ def _users(obj: dict) -> list[str]:
 
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-_HEAD = 8
+_NONCE_LEN = 4
+_HEAD = 8 + _NONCE_LEN
 CHUNK = config.MAX_PAYLOAD - _HEAD
 CELLS = GATE_CELLS_MIN
 
@@ -79,10 +80,13 @@ class CoderError(RuntimeError):
     pass
 
 
-def encode(op: int, flags: int, mid: int, part: int, body: bytes) -> bytes:
+def encode(op: int, flags: int, mid: int, part: int, nonce: bytes, body: bytes) -> bytes:
     if len(body) > CHUNK:
         raise ValueError(f"кусок {len(body)} длиннее {CHUNK}")
-    return MAGIC + bytes((op & 0xFF, flags & 0xFF)) + mid.to_bytes(2, "big") + part.to_bytes(2, "big") + body
+    if len(nonce) != _NONCE_LEN:
+        raise ValueError(f"nonce должен быть {_NONCE_LEN} байт, получено {len(nonce)}")
+    return (MAGIC + bytes((op & 0xFF, flags & 0xFF)) + mid.to_bytes(2, "big")
+           + part.to_bytes(2, "big") + nonce + body)
 
 
 def decode(payload: bytes):
@@ -92,7 +96,8 @@ def decode(payload: bytes):
     flags = payload[3]
     mid = int.from_bytes(payload[4:6], "big")
     part = int.from_bytes(payload[6:8], "big")
-    return op, flags, mid, part, payload[_HEAD:]
+    nonce = payload[8:_HEAD]
+    return op, flags, mid, part, nonce, payload[_HEAD:]
 
 
 def _note(raw: bytes):
@@ -117,8 +122,8 @@ def _note(raw: bytes):
     if decoded is None:
         trace("link-frame-foreign-magic", n=len(frame.payload), head=frame.payload[:8].hex())
         return None
-    op, flags, mid, part, body = decoded
-    trace("link-frame-c1", op=op, flags=flags, mid=mid, part=part, n=len(body))
+    op, flags, mid, part, nonce, body = decoded
+    trace("link-frame-c1", op=op, flags=flags, mid=mid, part=part, nonce=nonce.hex(), n=len(body))
     return decoded
 
 
@@ -138,6 +143,20 @@ class Link:
         self.seq = app.SeqCounter()
         self._mid = 1
         self._queue = 0
+        # Своя личность на весь срок жизни объекта, тот же приём, что у F1
+        # (fileshake.py's _nonce): без этого guest, перезапущенный посреди
+        # сессии (крах/перезагрузка VS Code), получает mid=1 заново и не
+        # отличает ответ на СВОЙ свежий запрос от чужого/старого кадра,
+        # оставшегося в retained-истории host'а (coder_c1_live_rediagnosis_
+        # 28nov.md, "нерешённый вопрос для владельца"). write_request()
+        # кладёт self._nonce в каждый кадр своего запроса, read_reply()
+        # отбрасывает всё с другим nonce — симметрично F1's wait_result().
+        self._nonce = os.urandom(_NONCE_LEN)
+        # Nonce ПОСЛЕДНЕГО прочитанного запроса — host эхо́ит именно его в
+        # write_reply()/write_error(), не свой self._nonce (у host'а он не
+        # означает ничего содержательного, т.к. host не читает ответы).
+        # Нулевой — до первого read_request() reply/error не зовутся.
+        self._peer_nonce = b"\x00" * _NONCE_LEN
         # Вызывается из read_request() только в простое (нет своего запроса в
         # сборке) и только когда кадр не наш (C1) — точка входа для чужого
         # протокола в том же слоте (F1, DropWatcher из ends.py). None — никто
@@ -159,10 +178,11 @@ class Link:
             self.transport._nudge_once = True
         self.transport.send_many(frames, limit=self.cells)
 
-    def _frame(self, op: int, flags: int, mid: int, part: int, body: bytes) -> bytes:
-        return framing.build_frame(config.NOTE, self.seq.take(), encode(op, flags, mid, part, body))
+    def _frame(self, op: int, flags: int, mid: int, part: int, nonce: bytes, body: bytes) -> bytes:
+        return framing.build_frame(config.NOTE, self.seq.take(), encode(op, flags, mid, part, nonce, body))
 
-    def _windows(self, mid: int, body: bytes, last_op: int, flags_base: int) -> list[list[bytes]]:
+    def _windows(self, mid: int, body: bytes, last_op: int, flags_base: int,
+                nonce: bytes) -> list[list[bytes]]:
         chunks = split_body(body)
         windows: list[list[bytes]] = []
         current: list[bytes] = []
@@ -171,13 +191,13 @@ class Link:
             end = index == last or len(current) + 1 == self.cells
             op = last_op if index == last else OP_PIECE
             flags = flags_base | (FLAG_WINDOW if end else 0)
-            current.append(self._frame(op, flags, mid, index, chunk))
+            current.append(self._frame(op, flags, mid, index, nonce, chunk))
             if end:
                 windows.append(current)
                 current = []
         return windows
 
-    def _wait_ack(self, mid: int) -> None:
+    def _wait_ack(self, mid: int, nonce: bytes) -> None:
         deadline = time.monotonic() + self.reply_wait
         while time.monotonic() < deadline:
             raw = self.transport.receive(max(0.0, deadline - time.monotonic()))
@@ -186,15 +206,16 @@ class Link:
             # Любой кадр — ход жив. Тишина длиннее reply_wait по-прежнему обрыв.
             deadline = time.monotonic() + self.reply_wait
             parsed = _note(raw)
-            if parsed and parsed[0] == OP_ACK and parsed[2] == mid:
+            if parsed and parsed[0] == OP_ACK and parsed[2] == mid and parsed[4] == nonce:
                 return
         trace("link-wait-ack-timeout", mid=mid)
         raise CoderError("снимок не подтвердили")
 
-    def _write(self, body: bytes, last_op: int, flags_base: int) -> int:
+    def _write(self, body: bytes, last_op: int, flags_base: int, nonce: bytes) -> int:
         mid = self._next_mid()
         self._sent_mid = mid
-        windows = self._windows(mid, body, last_op, flags_base)
+        self._sent_nonce = nonce
+        windows = self._windows(mid, body, last_op, flags_base, nonce)
         sizes = [sum(len(frame) for frame in window) for window in windows]
         rest = sum(sizes)
         for index, window in enumerate(windows):
@@ -202,13 +223,13 @@ class Link:
             self._queue = rest
             self._send(window)
             if index + 1 < len(windows):
-                self._wait_ack(mid)
+                self._wait_ack(mid, nonce)
         return len(windows)
 
     def write_request(self, obj: dict) -> None:
         plain = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         raw = zlib.compress(plain)
-        windows = self._write(raw, OP_END, FLAG_ZLIB)
+        windows = self._write(raw, OP_END, FLAG_ZLIB, self._nonce)
         # Пока писали запрос, в очередь мог попасть повтор прошлого ответа:
         # хост переиздает его новым номером ячейки уже после того, как гость
         # этот ответ прочитал. К новому запросу он не относится.
@@ -229,7 +250,11 @@ class Link:
     def write_reply(self, kind: str, text: str, final: bool) -> None:
         packed = json.dumps({"k": kind, "s": text}, ensure_ascii=False).encode("utf-8")
         raw = zlib.compress(packed)
-        windows = self._write(raw, OP_END if final else OP_PIECE, FLAG_ZLIB | FLAG_ALONE)
+        # Эхо nonce'а ПОСЛЕДНЕГО прочитанного запроса, не своего self._nonce:
+        # guest's read_reply() сверяет именно его со своим — см. докстринг
+        # self._peer_nonce в __init__().
+        windows = self._write(raw, OP_END if final else OP_PIECE, FLAG_ZLIB | FLAG_ALONE,
+                              self._peer_nonce)
         trace(
             "host-sent-reply",
             kind=kind,
@@ -242,18 +267,26 @@ class Link:
         )
         # Следующий снимок иначе затирает этот, гость видит только хвост.
         if not final:
-            self._wait_ack(self._sent_mid)
+            self._wait_ack(self._sent_mid, self._sent_nonce)
             trace("host-got-ack", mid=self._sent_mid)
 
     def write_error(self, text: str) -> None:
         # Ошибка — один кадр. Длинный текст режется: иначе середина уехала бы как кусок ответа.
-        self._write(text.encode("utf-8", "replace")[:CHUNK], OP_ERR, 0)
+        self._write(text.encode("utf-8", "replace")[:CHUNK], OP_ERR, 0, self._peer_nonce)
 
-    def _read_window(self, timeout: float | None, on_tick=None):
+    def _read_window(self, timeout: float | None, on_tick=None, expect_nonce: bytes | None = None):
+        """expect_nonce — только у read_reply() (guest): кадр с другим nonce —
+        не "чужой протокол" (on_tick тут не при чём, это вызвало бы ложный
+        провал F1/DropWatcher-крючка), а СВОЙ C1, но от другого запроса —
+        старый кадр из retained-истории host'а (coder_c1_live_rediagnosis_
+        28nov.md). Молча пропускается, как OP_ACK ниже — тот же принцип,
+        что wait_result()/offer() в fileshake.py.
+        """
         deadline = None if timeout is None else time.monotonic() + timeout
         parts: dict[int, bytes] = {}
         ended = False
         end_op = end_flags = end_mid = 0
+        end_nonce = b"\x00" * _NONCE_LEN
         while True:
             if deadline is None:
                 left = 5.0
@@ -281,12 +314,16 @@ class Link:
                 continue
             if parsed[0] == OP_ACK:
                 continue
-            op, flags, mid, part, body = parsed
+            op, flags, mid, part, nonce, body = parsed
+            if expect_nonce is not None and nonce != expect_nonce:
+                trace("link-frame-foreign-nonce", mid=mid, nonce=nonce.hex(),
+                     expect_nonce=expect_nonce.hex())
+                continue
             parts[part] = body
             # Конец мог прийти раньше начала. Собираем сплошной ряд с нуля.
             if op in (OP_END, OP_ERR) or flags & FLAG_WINDOW:
                 ended = True
-                end_op, end_flags, end_mid = op, flags, mid
+                end_op, end_flags, end_mid, end_nonce = op, flags, mid, nonce
             if not ended or not parts:
                 continue
             low = min(parts)
@@ -302,18 +339,18 @@ class Link:
                 n=len(blob),
                 head=blob[:8].hex(),
             )
-            return end_op, end_flags, end_mid, blob
+            return end_op, end_flags, end_mid, end_nonce, blob
 
-    def _ack(self, mid: int) -> None:
+    def _ack(self, mid: int, nonce: bytes) -> None:
         self._queue = 0
-        self._send([self._frame(OP_ACK, FLAG_WINDOW, mid, 0, b"")])
+        self._send([self._frame(OP_ACK, FLAG_WINDOW, mid, 0, nonce, b"")])
 
     def read_request(self) -> dict | None:
         chunks: list[bytes] = []
         flags = 0
         while True:
             try:
-                op, flags, mid, body = self._read_window(
+                op, flags, mid, nonce, body = self._read_window(
                     self.reply_wait if chunks else None,
                     on_tick=self.on_tick if not chunks else None,
                 )
@@ -321,11 +358,15 @@ class Link:
                 if chunks:
                     raise
                 return None
+            # Запоминается на каждом окне (не только на последнем): реплика
+            # (write_reply()/write_error()) эхо́ит именно это значение, не
+            # self._nonce (своей содержательной роли у host'а он не несёт).
+            self._peer_nonce = nonce
             if flags & FLAG_ALONE:
                 continue
             chunks.append(body)
             if op == OP_PIECE:
-                self._ack(mid)
+                self._ack(mid, nonce)
                 continue
             blob = b"".join(chunks)
             if op == OP_ERR:
@@ -349,9 +390,15 @@ class Link:
             return obj
 
     def read_reply(self):
-        """Куски ответа: пары (kind, text). Конец сообщения куском не является."""
+        """Куски ответа: пары (kind, text). Конец сообщения куском не является.
+
+        expect_nonce=self._nonce — принимать только окна, эхо́ящие nonce
+        СВОЕГО запроса (write_request() кладёт self._nonce в каждый его
+        кадр); всё остальное C1 в слоте — не наш ответ, а старый кадр
+        из retained-истории host'а (см. докстрит self._nonce в __init__()).
+        """
         while True:
-            op, flags, mid, body = self._read_window(self.reply_wait)
+            op, flags, mid, nonce, body = self._read_window(self.reply_wait, expect_nonce=self._nonce)
             if op == OP_ERR:
                 raise CoderError(body.decode("utf-8", "replace"))
             try:
@@ -368,7 +415,7 @@ class Link:
             trace("guest-unpacked-reply", kind=kind, n=len(text), text=_clip(text), final=op != OP_PIECE)
             # Финальный ответ тоже подтверждаем. Иначе хост через 0,94 с
             # переиздаст его новым номером, и следующий запрос примет копию за свежий ответ.
-            self._ack(mid)
+            self._ack(mid, nonce)
             if op == OP_PIECE:
                 if text:
                     yield kind, text

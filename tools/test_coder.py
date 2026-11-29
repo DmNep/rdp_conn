@@ -33,12 +33,13 @@ def pair(cells: int):
 
 
 print("=== 1. кусок не длиннее кадра ===")
-raw = encode(1, 0, 1, 0, b"x" * CHUNK)
+_NONCE = b"test"
+raw = encode(1, 0, 1, 0, _NONCE, b"x" * CHUNK)
 frame = build_frame(config.NOTE, 1, raw)
 parsed = parse_frame(frame)
 check("кадр разбирается", parsed.payload == raw)
 try:
-    encode(1, 0, 1, 0, b"x" * (CHUNK + 1))
+    encode(1, 0, 1, 0, _NONCE, b"x" * (CHUNK + 1))
     check("длинный кусок отвергнут", False)
 except ValueError:
     check("длинный кусок отвергнут", True)
@@ -94,6 +95,39 @@ except CoderError as exc:
     check("ошибка пришла", "нет модели" in str(exc), str(exc))
 thread.join(5)
 check("поток ошибки кончился", not thread.is_alive())
+
+print("=== 4. guest перезапущен посреди сессии: протухший ответ из retained-истории host'а не принят за свежий ===")
+# coder_c1_live_rediagnosis_28nov.md: новый Link (как после перезапуска
+# процесса) сбрасывает mid/nonce — без проверки nonce свежий guest мог бы
+# принять ответ, оставшийся в retained-истории host'а от ПРЕЖНЕГО круга,
+# за ответ на свой новый запрос.
+cb.MemoryClipboard.reset()
+host_transport = cb.ClipboardTransport(cb.MemoryClipboard(), peer_id="A", auto_pause=False)
+host = Link(host_transport, cells=CELLS, reply_wait=3)
+guest1_transport = cb.ClipboardTransport(cb.MemoryClipboard(), peer_id="B", auto_pause=False)
+guest1 = Link(guest1_transport, cells=CELLS, reply_wait=3)
+
+thread = threading.Thread(target=lambda: serve(host, lambda _m: iter([("text", "OLD")]), once=True))
+thread.start()
+got_old = list(ask(guest1, {"messages": [{"role": "user", "content": "first"}]}))
+thread.join(5)
+check("первый круг: OLD получен (оставляет его в retained-истории host'а)",
+     "".join(t for _, t in got_old) == "OLD", got_old)
+
+# "Перезапуск": тот же физический буфер (MemoryClipboard — общий слот), но
+# СОВЕРШЕННО новый Link — свой случайный self._nonce, mid снова с 1,
+# _seen_frames пуст. Реальный аналог — новый процесс coder guest.
+guest2 = Link(cb.ClipboardTransport(cb.MemoryClipboard(), peer_id="B", auto_pause=False),
+             cells=CELLS, reply_wait=3)
+check("у guest2 действительно другой nonce (иначе тест ничего не проверяет)",
+     guest2._nonce != guest1._nonce)
+
+thread = threading.Thread(target=lambda: serve(host, lambda _m: iter([("text", "NEW")]), once=True))
+thread.start()
+got_new = list(ask(guest2, {"messages": [{"role": "user", "content": "second"}]}))
+thread.join(5)
+check("guest2 получил СВОЙ свежий ответ, не протухший OLD из истории host'а",
+     "".join(t for _, t in got_new) == "NEW", got_new)
 
 print()
 if fails:

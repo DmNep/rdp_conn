@@ -697,7 +697,7 @@ def _frame_label(raw: bytes) -> tuple[str, int]:
     item = coder.decode(frame.payload)
     if item is None:
         return "NOTE", size
-    op, flags, _mid, _part, body = item
+    op, flags, _mid, _part, _nonce, body = item
     if op == coder.OP_PIECE:
         if flags & coder.FLAG_ALONE:
             kind = "ответ"

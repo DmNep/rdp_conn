@@ -30,7 +30,8 @@ def cell(who, num, raw):
 
 
 secret = "SECRET-PROMPT"
-frame = build_frame(config.NOTE, 1, encode(OP_PIECE, FLAG_WINDOW, 1, 0, secret.encode()))
+_NONCE = b"test"
+frame = build_frame(config.NOTE, 1, encode(OP_PIECE, FLAG_WINDOW, 1, 0, _NONCE, secret.encode()))
 slot = cell("B", 7, frame)
 
 print("=== 1. первое чтение не считается трафиком ===")
@@ -64,7 +65,7 @@ host = Watch(local="A")
 one = cell("A", 1, frame)
 host.note(one)
 check("в рдп", host.snapshot()["into"] == len(frame) and host.snapshot()["from"] == 0)
-other = build_frame(config.NOTE, 2, encode(OP_PIECE, FLAG_WINDOW, 2, 0, b"y"))
+other = build_frame(config.NOTE, 2, encode(OP_PIECE, FLAG_WINDOW, 2, 0, _NONCE, b"y"))
 packed = cell("B", 1, frame) + "|" + f"B:2:{base64.b64encode(other).decode('ascii')}"
 guest = Watch(local="A")
 guest.note(packed)
