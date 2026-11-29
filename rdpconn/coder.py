@@ -162,6 +162,9 @@ class Link:
         # протокола в том же слоте (F1, DropWatcher из ends.py). None — никто
         # не подписался, поведение не отличается от версии без этого крючка.
         self.on_tick = None
+        # Сколько ждать в простое, если on_tick просит заглянуть раньше
+        # пяти секунд (повтор FILE_DONE у DropWatcher). None — как было, 5 с.
+        self.idle_slice = None
 
     def _next_mid(self) -> int:
         mid = self._mid
@@ -290,6 +293,10 @@ class Link:
         while True:
             if deadline is None:
                 left = 5.0
+                if self.idle_slice is not None:
+                    hinted = self.idle_slice()
+                    if hinted is not None:
+                        left = min(left, max(0.05, hinted))
             else:
                 left = deadline - time.monotonic()
                 if left <= 0:

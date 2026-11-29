@@ -193,6 +193,25 @@ try:
 finally:
     fileshake.send_files = orig_send
 
+print("=== 5. повтор FILE_DONE не держит tick() весь span ===")
+cb.MemoryClipboard.reset()
+transport = cb.ClipboardTransport(cb.MemoryClipboard(), peer_id="B", auto_pause=False)
+retry_drop = Path(tempfile.mkdtemp(prefix="fileshake_drop_retry_")) / "drop"
+watcher = DropWatcher(transport, retry_drop)
+hs = Handshake(transport)
+started = time.monotonic()
+watcher._schedule_report(hs, fileshake.OP_DONE, b"{}", 5.0)
+elapsed = time.monotonic() - started
+check("первая запись вернулась сразу", elapsed < 0.5, f"{elapsed:.2f}s")
+due = watcher.next_retry_in()
+check("следующий повтор ещё впереди", due is not None and due > 0.5, due)
+watcher.tick(None)
+check("ранний tick не снимает расписание", watcher._pending is not None)
+watcher._pending["next_at"] = time.monotonic() - 1
+watcher._pending["deadline"] = time.monotonic()
+watcher.tick(None)
+check("после дедлайна расписание снято", watcher._pending is None)
+
 print()
 if fails:
     print(f"RESULT: FAIL {len(fails)}")

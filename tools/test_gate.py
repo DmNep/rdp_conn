@@ -216,6 +216,39 @@ def main() -> int:
     finally:
         stop_gate(stop, dial, listen, threads)
 
+    print("=== 5. khvost ne zhdet polnuyu tishinu ===")
+    cb.MemoryClipboard.reset()
+    transport = cb.ClipboardTransport(cb.MemoryClipboard(), peer_id="B", auto_pause=False)
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.setblocking(False)
+    try:
+        pipe = gate.Pipe(1)
+        pipe.mode = "http"
+        pipe.opened = True
+        pipe.to_peer.extend(b"x" * 8000)
+        started = time.monotonic()
+        _nxt, frames, fresh = gate._wait_reply(transport, srv, {1: pipe}, 1, 3.0)
+        elapsed = time.monotonic() - started
+        check(
+            "khvost ranshe tishiny",
+            fresh and not frames and elapsed < 1.0,
+            f"{elapsed:.2f}s fresh={fresh} frames={len(frames)}",
+        )
+        pipe.to_peer.clear()
+        started = time.monotonic()
+        _nxt, frames, fresh = gate._wait_reply(transport, srv, {1: pipe}, 1, 0.35)
+        elapsed = time.monotonic() - started
+        check(
+            "bez khvosta zhdet byudzhet",
+            (not fresh) and not frames and elapsed >= 0.3,
+            f"{elapsed:.2f}s fresh={fresh}",
+        )
+    finally:
+        srv.close()
+        transport.close()
+
     print("RESULT:", "ALL GREEN" if _failed == 0 else f"{_failed} FAILED")
     return 1 if _failed else 0
 

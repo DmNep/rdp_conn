@@ -12,12 +12,15 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from rdpconn import clipboard as cb
-from rdpconn.fileshake import Handshake, HandshakeError, decode, encode
+from rdpconn.fileshake import (
+    Handshake, HandshakeError, blind_window_s, decode, done_retry_span, encode,
+)
 
 fails = []
 
@@ -93,6 +96,8 @@ if result.get("offer") is not None:
     check("имена файлов совпали", sorted(n for n, _ in got.files) == names, got.files)
     check("размеры файлов совпали", sorted(s for _, s in got.files) == sorted([100, 200]))
     check("чанк дошёл", got.chunk == 65536, got.chunk)
+    check("слепое окно дошло как есть", abs(got.blind_s - offer.blind_s) < 0.01,
+          (got.blind_s, offer.blind_s))
 
 print("=== 3. offer -> decline -> отказ виден отправителю ===")
 sender, receiver = pair()
@@ -217,6 +222,37 @@ except HandshakeError as exc:
 # Ничего не должно было уйти в буфер — приёмник не видит кадра совсем.
 raw = receiver.transport.receive(0.2)
 check("в буфере пусто", raw is None, raw)
+
+print("=== 9. повтор дотягивает до конца слепого окна, не до фиксированных 12 с ===")
+floor = blind_window_s(0.0, None)
+check("маленький файл слепнет на пол", abs(floor - 10.0) < 0.01, floor)
+check("нулевой elapsed — пол плюс запас после пробуждения",
+      abs(done_retry_span(floor, 0.0) - 12.0) < 0.01, done_retry_span(floor, 0.0))
+long_blind = blind_window_s(10.0, None)
+check("оценка 10 с слепнет дольше 12 с", long_blind > 12.0, long_blind)
+check("уже прошедшие секунды не отрезают запас после пробуждения",
+      done_retry_span(long_blind, 8.0) > long_blind - 8.0,
+      done_retry_span(long_blind, 8.0))
+
+print("=== 10. FILE_FAIL повторяется всё окно, не одной записью ===")
+sender, _receiver = pair()
+stamps: list[float] = []
+orig_send = Handshake._send
+
+
+def counting_send(self, op, body=b""):
+    stamps.append(time.monotonic())
+    return None
+
+
+Handshake._send = counting_send
+try:
+    sender.report_fail("буфер побило", retry_s=0.35, retry_interval=0.1)
+finally:
+    Handshake._send = orig_send
+check("FILE_FAIL ушёл больше одного раза", len(stamps) >= 3, len(stamps))
+span = (stamps[-1] - stamps[0]) if len(stamps) >= 2 else None
+check("повторы уложились в окно", span is not None and span < 0.7, span)
 
 print()
 if fails:

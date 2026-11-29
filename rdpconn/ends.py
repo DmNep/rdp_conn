@@ -134,6 +134,7 @@ def _model(role: str, args, channel, talk) -> int:
             # beat-поток уже остановлен к этому моменту, писать в транспорт
             # кроме нас тут некому.
             link.on_tick = watcher.tick
+            link.idle_slice = watcher.next_retry_in
 
         def complete(messages):
             yield from coder.iter_llama(args.upstream, args.model, messages, timeout=max(wait, 30))
@@ -165,15 +166,23 @@ def _guest_with_drop(link, once_path, watcher) -> int:
             # tick() сам пишет в транспорт (FILE_READY, сама передача) —
             # лочить только receive() мало, иначе run_locked() в guest_loop()
             # может начать запрос прямо посреди уже идущей файловой передачи.
-            if lock.acquire(blocking=False):
-                try:
-                    raw = link.transport.receive(0.2)
-                    watcher.tick(raw)
-                finally:
-                    lock.release()
-                if raw is not None:
-                    continue
-            stop.wait(3.0)
+            if not lock.acquire(blocking=False):
+                # Запрос модели держит замок. due==0 здесь дал бы пустой
+                # цикл: повторить FILE_DONE всё равно нельзя, пока замок занят.
+                stop.wait(0.05)
+                continue
+            try:
+                raw = link.transport.receive(0.2)
+                watcher.tick(raw)
+            finally:
+                lock.release()
+            if raw is not None:
+                continue
+            pause = 3.0
+            due = watcher.next_retry_in()
+            if due is not None:
+                pause = min(pause, due)
+            stop.wait(pause)
 
     threading.Thread(target=poll, name="rdpconn-drop", daemon=True).start()
     try:
