@@ -113,6 +113,20 @@ _WARM_S = 180.0
 _SILENCE_BACKOFF_MAX_S = 60.0
 # Мелкие куски TCP подождать и увезти одним снимком. Полный снимок не ждёт.
 _COALESCE_S = 0.15
+# Асимметрия A↔B (AGENTS.md 2, 28.11.2026; project_koda_over_channel.md):
+# A→B (dial, пик ~26 КБ/с) оказался почти вдвое быстрее B→A (listen, пик
+# ~13 КБ/с) на одном и том же разогретом канале. Причина — не объём данных
+# и не redirect, а структура цикла: dial_loop's "если нет ответа, но есть
+# свой непереданный хвост — собрать и отправить, не дожидаясь ответа" (см.
+# ветку `_has_tail(pipes) and not transport.paused` в dial_loop) не имела
+# пары в listen_loop — там единственный путь отправить СЛЕДУЮЩИЙ снимок без
+# ответа от A был через полную тишину (`silence_wait`, не меньше 8 с на
+# реальном буфере, см. main()) с нарастающим бэкоффом, а не короткая
+# проверка «появился свежий хвост». _wait_reply() ниже использует этот же
+# короткий порог, что и dial_loop's `pause=0.15`, чтобы B не ждал полного
+# круга туда-обратно для своей следующей порции, когда A всё равно не
+# торопится отвечать.
+_EARLY_BACKLOG_WAIT_S = 0.15
 # Ячеек в одном снимке шлюза. 20 ячеек протокола команд сюда не входят:
 # у шлюза свой потолок, пока текст слота ниже размера, который редирект увозит.
 # Пишем с 40 ячеек. Читаем сразу до 58, иначе чужая ступень выглядит как потеря.
@@ -1608,7 +1622,12 @@ def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float):
     """Ждать снимок и при этом принимать новые соединения прокси.
 
     Нового клиента не держим до конца ожидания: иначе VS Code не дожидается
-    ответа прокси и «Повторить» у лимитов ничего не меняет.
+    ответа прокси и «Повторить» у лимитов ничего не меняет. Симметрично —
+    свежий непереданный хвост (`_has_tail`) после короткого
+    `_EARLY_BACKLOG_WAIT_S` тоже не держим до конца ожидания: это и есть
+    асимметрия A↔B, см. комментарий у `_EARLY_BACKLOG_WAIT_S` — без этого
+    B мог отправить следующую порцию только получив ответ A или простояв
+    всю `silence_wait` (минимум 8 с на реальном буфере).
     """
     end = time.monotonic() + total
     frames = []
@@ -1617,6 +1636,7 @@ def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float):
         pipe.sid for pipe in pipes.values()
         if pipe.mode and not pipe.opened and not pipe.failed
     }
+    tail_since: float | None = None
     while True:
         nxt = _accept(srv, pipes, nxt)
         pump(pipes, dial=False)
@@ -1628,6 +1648,14 @@ def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float):
         ):
             fresh = True
             break
+        if _has_tail(pipes):
+            if tail_since is None:
+                tail_since = time.monotonic()
+            elif time.monotonic() - tail_since >= _EARLY_BACKLOG_WAIT_S:
+                fresh = True
+                break
+        else:
+            tail_since = None
         left = end - time.monotonic()
         if left <= 0:
             break
