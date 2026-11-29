@@ -82,6 +82,10 @@ BULK_WATCH_WAIT_S = 180.0
 # попытка не успевает отдать байты текстом, пока buld_round снова и снова
 # хватает тот же поток под файл. Текст в отступе работает как обычно.
 BULK_COOLDOWN_S = 30.0
+# Повтор ACK файлового куска, пока собеседник не ответил текстом.
+# Тот же шаг, что у FILE_DONE в fileshake (живой прогон 29.11.2026):
+# чаще — и повтор перехватывает свой же снимок на редиректе.
+_FILE_ACK_REPEAT_S = 1.5
 # fileclip.py's свои дефолты (15 попыток × 0.1 с ≈ 1.5 с) калиброваны по
 # её собственным прежним живым тестам (file-FileClipboard, F:\rdp-lab) —
 # но живой прогон G6 28.11.2026 (трассировка, gate_bulk_oleSetClipboard_hang.md)
@@ -746,7 +750,51 @@ def _human_quiet(transport) -> bool:
     return bool(getattr(transport, "paused", False) or getattr(transport, "yielding", False))
 
 
+def _file_ack_held(transport) -> bool:
+    """Следующий файл класть нельзя: ACK предыдущего ещё не увиден."""
+    if transport is None or not getattr(transport, "file_ack_hold", False):
+        return False
+    since = getattr(transport, "file_ack_hold_since", 0.0)
+    if time.monotonic() - since >= BULK_ACK_WAIT_S:
+        transport.file_ack_hold = False
+        return False
+    return True
+
+
+def _arm_file_ack_hold(transport) -> None:
+    now = time.monotonic()
+    transport.file_ack_hold = True
+    transport.file_ack_hold_since = now
+    transport.file_ack_hold_at = now
+
+
+def _clear_file_ack_hold(transport) -> None:
+    if transport is not None:
+        transport.file_ack_hold = False
+
+
+def _file_ack_repeat_due(transport) -> bool:
+    if not _file_ack_held(transport):
+        return False
+    last = getattr(transport, "file_ack_hold_at", 0.0)
+    return time.monotonic() - last >= _FILE_ACK_REPEAT_S
+
+
+def _publish_file_release(transport, pipes: dict[int, Pipe], seq: app.SeqCounter) -> None:
+    """Текстовый снимок сразу после применённого ACK.
+
+    Получатель файла держит свой следующий OleSetClipboard, пока не увидит
+    любой кадр от нас. Пустой хвост — хотя бы OP_POLL, иначе отвечать не на что.
+    """
+    if _human_quiet(transport):
+        return
+    frames = build_frames(pipes, seq, drive=True)
+    send_snapshot(transport, frames)
+
+
 def apply_frames(pipes: dict[int, Pipe], frames, dial: bool, transport=None) -> None:
+    if frames and _file_ack_held(transport):
+        _clear_file_ack_hold(transport)
     for frame in frames:
         if frame.type != config.NOTE:
             continue
@@ -855,6 +903,15 @@ def apply_frames(pipes: dict[int, Pipe], frames, dial: bool, transport=None) -> 
 #
 # Серилизовано по решению владельца: один файловый перенос на весь процесс
 # разом, не по потоку — простая очередь, не отдельный лок на Pipe.
+#
+# ACK этого переноса — обычный текстовый снимок. Пока собеседник его не
+# увидел, следующий OleSetClipboard класть нельзя: он стирает единственный
+# ACK, оба конца ждут текст, а слот занят файлом (живой прогон 29.11.2026,
+# эхо 48 КБ, три минуты без единого кадра). Флаг висит на транспорте этой
+# стороны, не на Pipe: поток к этому моменту уже может закрыться, а запрет
+# относится ко всему буферу. Снимает любой следующий кадр собеседника либо
+# BULK_ACK_WAIT_S без единого кадра. В очереди за это время байты уходят
+# ячейками.
 
 
 def _cleanup_bulk_file(path: str) -> None:
@@ -1007,6 +1064,10 @@ def _wait_bulk_ack(transport, pipes: dict[int, Pipe], pipe: Pipe,
         app.say(f".. поток {pipe.sid}: файл подтверждён")
         _cleanup_bulk_file(state.path)
         pipe.bulk_out = None
+        # Снимок — до следующего круга. Иначе _bulk_round тут же уложит
+        # следующий файл поверх ACK, который собеседник ещё не прочитал.
+        _arm_file_ack_hold(transport)
+        _publish_file_release(transport, pipes, seq)
 
 
 def _receive_bulk(transport, pipes: dict[int, Pipe], pipe: Pipe,
@@ -1095,6 +1156,7 @@ def _receive_bulk(transport, pipes: dict[int, Pipe], pipe: Pipe,
     pipe.touch = time.monotonic()
     pipe.bulk_in = None
     app.say(f".. поток {pipe.sid}: {len(data)} байт файлом, подтверждаю")
+    _arm_file_ack_hold(transport)
     send_snapshot(transport, [_frame(seq, OP_ACK, pipe.sid, offset=pipe.local_got)])
 
 
@@ -1112,6 +1174,10 @@ def _bulk_round(transport, pipes: dict[int, Pipe], seq: app.SeqCounter, dial: bo
         _wait_bulk_ack(transport, pipes, outgoing, seq, dial)
         return True
     if _human_quiet(transport):
+        return False
+    # Обычный текстовый круг сам повторит OP_ACK. Новый файл — только
+    # когда собеседник ответил и флаг снят в apply_frames.
+    if _file_ack_held(transport):
         return False
     now = time.monotonic()
     candidate = max(
@@ -1544,13 +1610,20 @@ def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) ->
                 ceiling.observe(pipes)
             continue
         pause = 0.15 if _has_tail(pipes) else (0.3 if stop.is_set() else wait)
+        if _file_ack_held(transport):
+            since_sent = time.monotonic() - getattr(transport, "file_ack_hold_at", 0.0)
+            pause = min(pause, max(0.05, _FILE_ACK_REPEAT_S - since_sent))
         frames = recv_snapshot(transport, pause)
         if not frames:
             _finish_connect(pipes)
             ceiling.observe(pipes)
-            if _has_tail(pipes) and not transport.paused:
+            repeat = (_file_ack_repeat_due(transport) and not transport.paused
+                      and not getattr(transport, "yielding", False))
+            if repeat or (_has_tail(pipes) and not transport.paused):
                 gather(pipes, 0.05, ceiling.cells)
-                _emit(transport, pipes, seq, poll=False, bias=bias, ceiling=ceiling)
+                _emit(transport, pipes, seq, poll=repeat, bias=bias, ceiling=ceiling)
+                if repeat:
+                    transport.file_ack_hold_at = time.monotonic()
             continue
         last_frame_at = time.monotonic()
         chronic_warned = False
@@ -1817,8 +1890,13 @@ def listen_loop(transport, proxy_host: str, proxy_port: int, stop, wait: float,
                     app.warn(f"?? снимок шлюза не ушёл: {fail}")
                     time.sleep(0.2)
                 continue
-            nxt, reply, fresh = _wait_reply(transport, srv, pipes, nxt, silence_wait)
+            wait_for = silence_wait
+            if _file_ack_held(transport):
+                wait_for = min(silence_wait, _FILE_ACK_REPEAT_S)
+            nxt, reply, fresh = _wait_reply(transport, srv, pipes, nxt, wait_for)
             if not reply:
+                if _file_ack_held(transport) and wait_for < silence_wait:
+                    continue
                 if fresh or transport.paused:
                     continue
                 for pipe in pipes.values():

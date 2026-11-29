@@ -25,8 +25,10 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from rdpconn import app
 from rdpconn import clipboard as cb
 from rdpconn import fileclip
+from rdpconn import framing
 from rdpconn import gate
 
 _failed = 0
@@ -334,6 +336,94 @@ def main() -> int:
         check("ровно один поток ушёл в файловый режим", len(started) == 1, str(len(started)))
     finally:
         unpatch_fileclip(saved)
+
+    print("=== 6. ACK файла держит слот текстом, следующий файл ждёт ответ ===")
+
+    class Scripted:
+        def __init__(self, incoming=()):
+            self.incoming = list(incoming)
+            self.sent = []
+
+        def send_many(self, frames, limit=None):
+            self.sent.append(list(frames))
+
+        def receive(self, timeout):
+            if not self.incoming:
+                return None
+            return self.incoming.pop(0)
+
+    def ops_of(raws) -> list[int]:
+        found = []
+        for raw in raws:
+            item = gate.unpack(framing.parse_frame(raw).payload)
+            if item is not None:
+                found.append(item[0])
+        return found
+
+    fake = FakeFileClip()
+    saved = patch_fileclip(fake)
+    tmp = tempfile.mkdtemp(prefix="rdpconn-gate-ack-")
+    try:
+        payload = b"bulk-ack-hold"
+        path = os.path.join(tmp, "piece.bin")
+        Path(path).write_bytes(payload)
+        fake.send_files([path])
+        calls_after_setup = fake.send_calls
+
+        receiver = Scripted()
+        seq = app.SeqCounter()
+        pipe = gate.Pipe(7)
+        pipe.bulk_in = gate._BulkIn(
+            offset=0, length=len(payload),
+            digest=hashlib.sha256(payload).hexdigest(),
+            seen_at=time.monotonic(), skip=0,
+        )
+        gate._receive_bulk(receiver, {7: pipe}, pipe, seq, dial=False)
+        check("приём выставил запрет следующего файла", gate._file_ack_held(receiver))
+        check("первый ACK ушёл текстом", gate.OP_ACK in ops_of(receiver.sent[-1]))
+
+        pipes = {7: pipe, 8: gate.Pipe(8)}
+        pipes[8].to_peer.extend(os.urandom(gate.BULK_THRESHOLD + 100))
+        busy = gate._bulk_round(receiver, pipes, seq, dial=False)
+        check("пока ответа нет, файл не предлагается",
+              not busy and fake.send_calls == calls_after_setup,
+              f"busy={busy} send={fake.send_calls}")
+
+        peer = framing.parse_frame(gate._frame(seq, gate.OP_POLL, 0))
+        gate.apply_frames(pipes, [peer], dial=False, transport=receiver)
+        check("кадр собеседника снимает запрет", not gate._file_ack_held(receiver))
+        busy = gate._bulk_round(receiver, pipes, seq, dial=False)
+        check("после ответа файл снова можно положить",
+              busy and fake.send_calls == calls_after_setup + 1,
+              f"busy={busy} send={fake.send_calls}")
+
+        sender_pipe = gate.Pipe(3)
+        blob = b"z" * 200
+        sender_pipe.to_peer.extend(blob)
+        offer_path = os.path.join(tmp, "offer.bin")
+        Path(offer_path).write_bytes(blob)
+        sender_pipe.bulk_out = gate._BulkOut(
+            offset=0, length=len(blob), digest="00",
+            path=offer_path, sent_at=time.monotonic(),
+        )
+        ack = gate._frame(app.SeqCounter(), gate.OP_ACK, 3, offset=len(blob))
+        sender = Scripted([ack])
+        sender_seq = app.SeqCounter()
+        gate._wait_bulk_ack(sender, {3: sender_pipe}, sender_pipe, sender_seq, dial=True)
+        check("ACK сдвинул base и снял исходящий файл",
+              sender_pipe.bulk_out is None and sender_pipe.base == len(blob))
+        check("отправитель сразу ответил текстом и держит следующий файл",
+              gate._file_ack_held(sender) and bool(sender.sent)
+              and gate.OP_POLL in ops_of(sender.sent[-1]))
+        sender_pipe.to_peer.extend(os.urandom(gate.BULK_THRESHOLD + 50))
+        before = fake.send_calls
+        busy = gate._bulk_round(sender, {3: sender_pipe}, sender_seq, dial=True)
+        check("отправитель не кладёт следующий файл, пока нет ответа",
+              not busy and fake.send_calls == before,
+              f"busy={busy} send={fake.send_calls}")
+    finally:
+        unpatch_fileclip(saved)
+        shutil.rmtree(tmp, ignore_errors=True)
 
     print()
     if _failed:
