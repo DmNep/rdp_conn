@@ -182,7 +182,7 @@ last = cb.HISTORY_SLOTS + 8
 long_chain = "|".join(
     "OLD:%d:%s" % (n, base64.b64encode(b"x" * 8).decode("ascii"))
     for n in range(1, last + 1))
-cb.MemoryClipboard().write("RDP1|" + long_chain)
+cb.MemoryClipboard().write(cb.PREFIX + "|" + long_chain)
 me2 = cb.ClipboardTransport(cb.MemoryClipboard(), peer_id="NEW")
 me2.send(cases[0][1])
 slotted = cb.MemoryClipboard().read()
@@ -365,17 +365,17 @@ a.close(); b.close()
 
 print("=== 5. bityy nash kadr molchit (CRC reshaet vyzyvayushchemu) ===")
 a, b = pair()
-cb.MemoryClipboard().write("RDP1|deadbeef:1:###not-base64###")
+cb.MemoryClipboard().write(cb.PREFIX + "|deadbeef:1:###not-base64###")
 check("bit base64 -> None", b.receive(timeout=0.1) is None)
 check("bit nash kadr NE zanimaet slot", not b.busy and not b.paused,
       "inache pomykha v slote vetchno vyzhila by obmen")
-cb.MemoryClipboard().write("RDP1|deadbeef:1:AQID")  # valid base64, no ne kadr
+cb.MemoryClipboard().write(cb.PREFIX + "|deadbeef:1:AQID")  # valid base64, no ne kadr
 got = b.receive(timeout=0.1)
 check("valid base64 prokachaetsya naverk", got == b"\x01\x02\x03",
       "parse_frame sam reshaet pro CRC")
 # Yaichek v tekste neskolko: nerazbiraemaya ne dolzhna tashit' za soboi
 # razbiraemuyu, inache odna pomyekha glushila by obe napravleniya.
-cb.MemoryClipboard().write("RDP1|broken|deadbeef:2:AQID")
+cb.MemoryClipboard().write(cb.PREFIX + "|broken|deadbeef:2:AQID")
 got = b.receive(timeout=0.1)
 check("sorvannaya yaichek ne glushit sosednyuyu", got == b"\x01\x02\x03",
       repr(got))
@@ -429,7 +429,7 @@ a.resume()   # v slote nash kadr -> restore ego kladet obratno
 slotted = cb.MemoryClipboard().read()
 # Merge-format: svoya yaichek "A:<nomer>:<base64>", pri etom nomer vyse
 # pervogo (restore publikuetsya kak novyi kadrovyi nomer, a ne povtor).
-check("slot opyat nash", slotted is not None and slotted.startswith("RDP1|A:")
+check("slot opyat nash", slotted is not None and slotted.startswith(cb.PREFIX + "|A:")
       and base64.b64encode(cases[2][1]).decode("ascii") in slotted,
       repr(slotted)[:40])
 check("B vnov prinyal posle restore", b.receive(timeout=0.2) == cases[2][1])
@@ -503,6 +503,24 @@ a._maybe_nudge()
 check("posle ocheredi povtor pishetsya", cb.MemoryClipboard._text != kept)
 a.close()
 
+cb.MemoryClipboard.reset()
+a = cb.ClipboardTransport(cb.MemoryClipboard(), peer_id="A")
+wide = cb.HISTORY_SLOTS * 3
+a.send_many([bytes([i % 256]) * 8 for i in range(wide)], limit=wide)
+first_cells = a._parse(cb.MemoryClipboard._text)["A"]
+a._nudge_mine = a._my_history
+a._nudge_at = 0
+a._maybe_nudge()
+second_cells = a._parse(cb.MemoryClipboard._text)["A"]
+check("povtor shirokogo — korotkii tychok",
+      len(first_cells) == wide and len(second_cells) == cb.HISTORY_SLOTS,
+      f"{len(first_cells)} -> {len(second_cells)}")
+newest = {b64 for _, b64 in first_cells[:cb.HISTORY_SLOTS]}
+check("tychok — novye yacheiki snimka pod novymi nomerami",
+      {b64 for _, b64 in second_cells} == newest
+      and min(n for n, _ in second_cells) > max(n for n, _ in first_cells))
+a.close()
+
 print("=== 12. nomer slota operezhaet tekst ===")
 
 
@@ -535,7 +553,7 @@ rx = cb.ClipboardTransport(late, peer_id="B", auto_pause=False)
 payload = cases[0][1]
 late.seq_n = 8
 late.delay = 1
-late.pending = "RDP1|A:7:" + base64.b64encode(payload).decode("ascii")
+late.pending = cb.PREFIX + "|A:7:" + base64.b64encode(payload).decode("ascii")
 got = rx.receive(2.5)
 check("kadr doshel so vtorogo chteniya", got == payload, repr(got)[:80] if got else "None")
 rx.close()

@@ -34,7 +34,7 @@ def main() -> int:
     print(f">> пачка из {args.burst} быстрых текстовых записей со СВОЕЙ стороны...", flush=True)
     t0 = time.monotonic()
     for i in range(args.burst):
-        store.write(f"RDP1|B:{i}:guest-burst-{i}-" + "y" * 40)
+        store.write(f"{cb.PREFIX}|B:{i}:guest-burst-{i}-" + "y" * 40)
         time.sleep(args.burst_gap)
     print(f">> пачка заняла {time.monotonic() - t0:.2f} с, жду файл от хоста "
          f"(timeout={args.timeout:g} с)...", flush=True)

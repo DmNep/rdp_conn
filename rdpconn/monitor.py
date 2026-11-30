@@ -643,11 +643,10 @@ setInterval(tick, 1000);
 
 def _cells(text: str):
     """Ячейки слота, без записи и без состояния транспорта."""
-    import base64
-    import binascii
+    from .clipboard import PREFIX, cell_decode
 
     parts = text.split("|")
-    if len(parts) < 2 or parts[0] != "RDP1":
+    if len(parts) < 2 or parts[0] != PREFIX:
         return
     for part in parts[1:]:
         fields = part.split(":")
@@ -657,8 +656,8 @@ def _cells(text: str):
         if not who or not num.isdigit():
             continue
         try:
-            raw = base64.b64decode(b64, validate=True)
-        except (binascii.Error, ValueError):
+            raw = cell_decode(b64)
+        except ValueError:
             continue
         yield who, int(num), b64, raw
 
@@ -777,7 +776,9 @@ class Watch:
             if self.hold == "чужая копия":
                 self.hold = ""
             return
-        if not text.startswith("RDP1|"):
+        from .clipboard import PREFIX
+
+        if not text.startswith(PREFIX + "|"):
             if not seed and self.slot != "чужая копия":
                 self._event(f"чужая копия  {len(text)} символов")
             self.slot = "чужая копия"

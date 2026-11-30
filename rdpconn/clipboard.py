@@ -14,12 +14,12 @@ RDP. Буфер обмена при этом живёт внутри того ж
 Две вещи буфер обмена делает неудобными, и обе закрыты явно.
 
 Слот один и глобальный: любое приложение, скопировавшее текст, затирает наш
-кадр. Спасает маркер RDP1|<id>:<номер>:<base64>[|...]: текст без него — чужая
+кадр. Спасает маркер RC|<id>:<номер>:<base64>[|...]: текст без него — чужая
 копия, она просто не разбирается и молча отбрасывается. Ячеек в тексте может
 быть несколько (по одной на каждую сторону), поэтому ответ собеседника не
 затирает его же команду — направления живут в одном буфере независимо.
 
-Версия формата зашита в сам префикс ("RDP1"), а не в поле внутри ячейки:
+Версия формата зашита в сам префикс ("RC"), а не в поле внутри ячейки:
 расхождение версий обязано дать пустой разбор, а не неверно прочитанный кадр.
 Смешивать концы разных версий нельзя — обмен не состоится молча.
 
@@ -59,18 +59,47 @@ import secrets
 import threading
 import time
 
-from . import config, statcell
+from . import config, dense, statcell
 
-# Маркер нашего кадра и версия формата в одном токене. Текст слота без него —
-# чужая копия. Кадр старого формата (XCONN1) здесь не разберётся и будет принят
-# за человеческую копию: это намеренно, молча смешивать концы разных версий
+# Маркер нашего кадра и версия формата в одном токене. Два символа, не четыре:
+# префикс пишется один раз на всю запись. Текст слота без него — чужая копия.
+# Прежние префиксы (XCONN1, RDP1) здесь не разберутся и будут приняты за
+# человеческую копию: это намеренно, молча смешивать концы разных версий
 # нельзя, а занятый слот хотя бы виден человеку.
-PREFIX = "RDP1"
+PREFIX = "RC"
 SEPARATOR = "|"
 # Разделитель полей внутри ячейки. base64 не содержит ни ':', ни '|', а id
 # стороны (hex или короткая метка) не должен содержать ':' — иначе разбор
 # ячейки "id:n:b64" станет неоднозначным.
 FIELD = ":"
+
+
+def cell_encode(raw: bytes) -> str:
+    """Третье поле ячейки. base64, а при RDPCONN_DENSE=1 — плотный алфавит."""
+    if config.DENSE:
+        return dense.encode(raw)
+    return base64.b64encode(raw).decode("ascii")
+
+
+def cell_decode(field: str) -> bytes:
+    """Третье поле ячейки -> байты. Плохое поле даёт ValueError.
+
+    binascii.Error у base64 — подкласс ValueError. Формат определяется
+    самим полем: у base64 только ASCII, у плотного алфавита ни одного
+    ASCII-символа. Поэтому флаг DENSE на чтение не влияет, и сторона с
+    плотной записью принимает base64 так же, как обычная.
+    """
+    if field.isascii():
+        return base64.b64decode(field, validate=True)
+    return dense.decode(field)
+
+
+def cell_chars(raw: bytes) -> int:
+    """Сколько символов ячейка займёт в тексте слота, с запасом на номер."""
+    if config.DENSE:
+        return 12 + dense.chars_for(len(raw))
+    return 12 + 4 * ((len(raw) + 2) // 3)
+
 
 # Сколько последних ячеек одной стороны остаётся в тексте слота.
 # Число живёт в config: это потолок протокола, и он должен вмещать
@@ -96,6 +125,31 @@ STALE_FAST_TRIES = 8
 # На стенде повтор ещё доходил при 0.7 с и начинал стирать ответ при 0.6 с.
 # В работе предел × PACE_MARGIN: 0.7 × 1.33 = 0.94 с.
 NUDGE_AFTER_S = 0.94
+# Номер слота сменился, а текста нет (`read-none`): гость при этом на 10–12 с
+# переставал видеть записи хоста (замер 30.11.2026, 7 случаев на 66 чтений).
+# Раньше номер сразу помечался прочитанным и чтение не повторялось. Теперь тот
+# же номер перечитывается: сколько раз и с какой паузой.
+READ_NONE_TRIES = 6
+READ_NONE_RETRY_S = 0.15
+# Редирект не объявляет собеседнику запись, сделанную слишком скоро после
+# предыдущей записи той же стороны. Трассы обеих сторон 30.11.2026 (1 МБ,
+# 47 с, часы сведены): с паузой 0.3–0.6 с запись не дошла ни разу (0 из 38 в
+# обе стороны), с паузой от 0.85 с дошло 79 из 81. Граница между 0.6 и 0.85 с.
+# Поэтому следующую запись ждём не раньше этого срока: она ляжет вне мёртвого
+# окна и дойдёт с первого раза, а не после повтора через секунду.
+WRITE_GAP_S = 0.85
+# Подтверждение собеседника тоже ждёт WRITE_GAP_S с его прошлой записи, и при
+# исправном канале приходит через ~0.92 с после нашего снимка. Повтор через
+# 0.94 с попадал на него с запасом 20 мс: на 4 МБ (30.11.2026) повтор хоста
+# и ACK гостя легли с разницей в 30 мс, и направление хост → гость не
+# оживало до конца передачи (260 с, 14 КБ/с вместо 62). Повтор — страховка от
+# потерянного ACK, поэтому он ждёт дольше типичного ответа.
+NUDGE_ACK_MARGIN_S = 0.6
+
+
+def nudge_delay() -> float:
+    """Через сколько повторять запись, если ответа нет."""
+    return max(NUDGE_AFTER_S, WRITE_GAP_S + NUDGE_ACK_MARGIN_S)
 # Столько байт одной записи редирект увозит: первая часто остаётся на хосте,
 # повтор тех же байт новой ячейкой через секунду доходит. Крупнее этого
 # первая запись на хосте и остаётся, и тот же повтор её не вытаскивает.
@@ -201,8 +255,14 @@ class WindowsClipboard:
         """
         return self._user32.GetClipboardSequenceNumber()
 
+    # Почему последний read() вернул None: для трассы. «unavailable» — формата
+    # текста в слоте ещё нет, «nodata:N» — формат объявлен, но GetClipboardData
+    # данных не отдал (N — GetLastError сразу после вызова).
+    last_none = None
+
     def read(self):
         if not self._user32.IsClipboardFormatAvailable(self.CF_UNICODETEXT):
+            self.last_none = "unavailable"
             return None
         if not self._open():
             # Не None: пустой слот тоже None, и вызывающий не отличил бы
@@ -212,6 +272,7 @@ class WindowsClipboard:
         try:
             handle = self._user32.GetClipboardData(self.CF_UNICODETEXT)
             if not handle:
+                self.last_none = f"nodata:{self._kernel32.GetLastError()}"
                 return None
             pointer = self._kernel32.GlobalLock(handle)
             if not pointer:
@@ -774,6 +835,10 @@ class ClipboardTransport:
         self._nudge_at = None
         self._nudge_mine = None
         self._nudge_once = False
+        # Момент последней своей записи в живой буфер: см. WRITE_GAP_S.
+        self._last_write_at = None
+        # Сколько раз подряд этот номер слота прочитан без текста.
+        self._none_tries = 0
         # Кадры, найденные в слоте, но ещё не отданные вызывающему: очередь,
         # потому что в merge-тексте за одну запись слота могут стоять новые
         # ячейки сразу обеих сторон.
@@ -1154,6 +1219,7 @@ class ClipboardTransport:
                                seq=seq, seen_seq=self._seen_seq)
                     self._pending_seq = seq
                     self._stale_tries = 0
+                    self._none_tries = 0
                     # Первое чтение сразу: на слоте в памяти текст уже новый,
                     # и короткие таймауты тестов на это рассчитаны.
                     self._read_at = now
@@ -1191,13 +1257,22 @@ class ClipboardTransport:
                         from . import fileclip as _fileclip
                         formats = _fileclip._list_current_formats()
                     _app.trace("gate-clip-read-none", peer=self.peer_id, seq=seq,
-                               formats=formats)
+                               formats=formats, tries=self._none_tries,
+                               reason=getattr(self._store, "last_none", None))
                 else:
+                    if self._none_tries:
+                        _app.trace("gate-clip-read-none-recovered", peer=self.peer_id,
+                                   seq=seq, tries=self._none_tries)
                     _app.trace("gate-clip-read-ok", peer=self.peer_id, seq=seq,
                                length=len(text), head=text[:60], dup=(text == self._last_text))
                 # Пока строка прежняя, номер открыт. Следующий receive()
                 # продолжит ждать: ожидание длиннее одного вызова.
-                if text == self._last_text:
+                if text is None and self._none_tries < READ_NONE_TRIES:
+                    # Текста нет, но номер не помечаем прочитанным: тот же
+                    # номер перечитаем через READ_NONE_RETRY_S.
+                    self._none_tries += 1
+                    self._read_at = now + READ_NONE_RETRY_S
+                elif text == self._last_text:
                     self._stale_tries += 1
                     gap = STALE_FAST_S if self._stale_tries <= STALE_FAST_TRIES else STALE_RECHECK_S
                     self._read_at = now + gap
@@ -1240,7 +1315,7 @@ class ClipboardTransport:
         if self._nudge_at is None or time.monotonic() < self._nudge_at:
             return
         if self._pending:
-            self._nudge_at = time.monotonic() + NUDGE_AFTER_S
+            self._nudge_at = time.monotonic() + nudge_delay()
             return
         mine = self._nudge_mine
         self._nudge_at = None
@@ -1252,11 +1327,16 @@ class ClipboardTransport:
                       history_mismatch=mine is not None and self._my_history is not mine,
                       paused=self.paused)
             return
-        frames = [base64.b64decode(b64) for _, b64 in reversed(mine)]
+        frames = [cell_decode(b64) for _, b64 in reversed(mine)]
         if not frames:
             return
         from . import app as _app
         _app.trace("gate-clip-nudge-fire", peer=self.peer_id, n_frames=len(frames))
+        # Снимок шлюза шире HISTORY_SLOTS, повтор кладёт только его новые
+        # ячейки. Это короткий тычок: собеседник, уже забравший снимок, снова
+        # шлёт ACK. Полный повтор он забирал и разбирал бы заново, и круг рос
+        # с 2 до 3 с (живой прогон 30.11.2026). Не забравший оригинал увидит
+        # дыру, подтвердит старое смещение, и снимок уйдёт целиком ответом.
         self._publish_many(frames, keep_history=False, schedule_nudge=False)
         hook = getattr(self, "on_nudge", None)
         if hook is not None:
@@ -1313,7 +1393,7 @@ class ClipboardTransport:
         if not isinstance(self._store, WindowsClipboard) or self.paused:
             return
         self._nudge_mine = self._my_history
-        self._nudge_at = time.monotonic() + NUDGE_AFTER_S
+        self._nudge_at = time.monotonic() + nudge_delay()
 
     def _publish_many(self, frames, keep_history: bool = True,
                       schedule_nudge: bool = True, limit: int | None = None) -> None:
@@ -1350,7 +1430,7 @@ class ClipboardTransport:
         fresh = []
         for raw in frames:
             self._out_seq += 1
-            fresh.append((self._out_seq, base64.b64encode(raw).decode("ascii")))
+            fresh.append((self._out_seq, cell_encode(raw)))
         # Своя очередь newest-first. В слот входит вся пачка, а не только
         # последняя ячейка: иначе редирект увозил бы хвост без ACK.
         # Служебная ячейка добавляется сверху и данные не вытесняет:
@@ -1366,7 +1446,7 @@ class ClipboardTransport:
                 mine.extend(older[:room])
         if stat is not None:
             self._out_seq += 1
-            mine.insert(0, (self._out_seq, base64.b64encode(stat).decode("ascii")))
+            mine.insert(0, (self._out_seq, cell_encode(stat)))
         self._my_history = mine
         self._meter_out = sum(len(raw) for raw in frames)
         head = mine[0]
@@ -1374,6 +1454,9 @@ class ClipboardTransport:
         landed = False
         text_in = None
         for _attempt in range(PUBLISH_TRIES):
+            # Пауза до чтения слота, не после: за время сна собеседник мог
+            # записать, и номер для проверки перед записью должен быть свежим.
+            self._respect_write_gap()
             # Содержимое перечитывается прямо перед сборкой текста, а не
             # берётся из памяти: окно между «увидели чужую ячейку» и «записали
             # свою» должно быть минимальным, иначе параллельная запись
@@ -1413,6 +1496,7 @@ class ClipboardTransport:
             _app.trace("gate-clip-publish-write", peer=self.peer_id, length=len(merged),
                       attempt=_attempt)
             self._store.write(merged)
+            self._last_write_at = time.monotonic()
             self._note_local_write(merged)
             if text_in == self._human_released_text:
                 self._human_released_text = None
@@ -1437,11 +1521,27 @@ class ClipboardTransport:
                 from . import app as _app
                 _app.trace("gate-clip-publish-write-fallback", peer=self.peer_id, length=len(merged))
                 self._store.write(merged)
+                self._last_write_at = time.monotonic()
                 self._note_local_write(merged)
                 if text_in == self._human_released_text:
                     self._human_released_text = None
         if schedule_nudge:
             self._schedule_nudge()
+
+    def _respect_write_gap(self) -> None:
+        """Выждать WRITE_GAP_S с прошлой своей записи в живой буфер.
+
+        Только для настоящего буфера Windows: в памяти и в файле мёртвого окна
+        нет, и тесты не должны спать.
+        """
+        last = self._last_write_at
+        if last is None or not isinstance(self._store, WindowsClipboard):
+            return
+        wait = last + WRITE_GAP_S - time.monotonic()
+        if wait > 0:
+            from . import app as _app
+            _app.trace("gate-clip-write-gap-wait", peer=self.peer_id, wait=round(wait, 3))
+            time.sleep(wait)
 
     def _note_local_write(self, merged: str) -> None:
         """Запомнить свою запись. Ответ ждём по новому номеру, буфер не трогаем."""
@@ -1474,7 +1574,7 @@ class ClipboardTransport:
 
     def _cell_is_stats(self, pair) -> bool:
         try:
-            raw = base64.b64decode(pair[1], validate=True)
+            raw = cell_decode(pair[1])
         except (binascii.Error, ValueError, IndexError):
             return False
         return statcell.is_frame(raw)
@@ -1592,7 +1692,7 @@ class ClipboardTransport:
                 if (num, b64) in seen:
                     continue
                 try:
-                    data = base64.b64decode(b64, validate=True)
+                    data = cell_decode(b64)
                 except (binascii.Error, ValueError):
                     continue
                 self._seen_frames.setdefault(who, []).append((num, b64))

@@ -73,7 +73,7 @@ try:
 
     c6 = gate.Ceiling(peer_id="F")
     c6.armed = True
-    c6.nudge_seen = True
+    c6.nudge_at = 0.0
     c6.need = {1: 10}
     c6._drop()
     check("после первой потери кэш обновлён (ступенью ниже, не сразу на минимум)",

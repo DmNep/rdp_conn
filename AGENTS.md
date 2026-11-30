@@ -141,7 +141,8 @@ A: cd C:\Users\d.proskurnin\projects\rdp_conn
 | `rdpconn/crc.py` | CRC-16/CCITT-FALSE |
 | `rdpconn/framing.py` | сборка и разбор кадра, коды отказа, конструкторы кадров |
 | `rdpconn/segment.py` | команда длиннее `MAX_PAYLOAD` — кадры-кусочки `SEG1` (`docs/protocol.md` 4) |
-| `rdpconn/clipboard.py` | слот: маркер `RDP1`, история ячеек, занятость, пауза, горячая клавиша |
+| `rdpconn/clipboard.py` | слот: маркер `RC`, история ячеек, занятость, пауза, горячая клавиша; `cell_encode`/`cell_decode`/`cell_chars` — третье поле ячейки |
+| `rdpconn/dense.py` | опытный плотный алфавит ячейки, 15 бит на символ BMP; включается `RDPCONN_DENSE=1` (`config.DENSE`), по умолчанию выключен (`docs/protocol.md` 14) |
 | `rdpconn/app.py` | аргументы, обмен, `SeqCounter`, heartbeat, вывод, `trace()` (`RDPCONN_TRACE`, общий для `gate`/`coder`), `open_channel()` — общая точка для singleton-блокировки и стартовой подсказки; `CHRONIC_STALL_S`/`Heartbeat.chronic()` — подсказка переподключить RDP при затяжном (3+ мин) простое, не просто обычная пауза редиректа |
 | `rdpconn/singleton.py` | защита от второй копии роли на этой машине: мьютекс по `(role, peer_id)`, `--replace`; `claim_guest()`/`watch_parent()` для coder guest переехали сюда |
 | `rdpconn/diag.py` | фоновая (не блокирующая открытие канала!) подсказка про штатный канал: интернет, `\\tsclient` |
@@ -188,6 +189,8 @@ python tools\test_fileshake_drop.py  # DropWatcher: drop-папка поверх
 python tools\test_singleton.py    # мьютекс по (role, peer_id), --replace, настоящий второй процесс
 python tools\test_diag.py         # стартовая подсказка: интернет/\\tsclient, фон, не блокирует
 python tools\test_gate_ceiling_cache.py  # потолок ячеек переживает перезапуск процесса
+python tools\test_dense.py         # плотный алфавит ячейки: кодек, алфавит, слот в памяти, константы gate (без буфера Windows)
+python tools\test_dense_gate.py    # крупный ответ через gate текстом, слот в памяти; RDPCONN_DENSE=1 — плотный режим
 python tools\test_gate_bulk.py     # крупный кусок через fileclip вместо ячеек, откат при сбое
 python tools\test_gate_chronic_stall.py  # подсказка переподключить RDP при затяжном простое dial/listen
 python tools\test_clipboard_write_retry.py  # retry SetClipboardData (gle=1418), настоящая гонка двух процессов
@@ -335,5 +338,5 @@ git-bash/MINGW даёт ложный `FAIL` на проверке `cmd /c set` �
 - Не делать релиз, `git init`, push и правку чужих веток без запроса владельца.
 - Не переписывать `docs/protocol.md` под «то, что удобно сейчас»: сначала
   решение владельца, потом код.
-- Не менять `RDP1` в префиксе слота молча: расхождение версий обязано дать
+- Не менять `RC` в префиксе слота молча: расхождение версий обязано дать
   пустой разбор, а не неверно прочитанный кадр.

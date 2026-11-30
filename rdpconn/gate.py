@@ -66,7 +66,11 @@ MAX_STREAMS = 2
 # через обычные ячейки при старом значении 128 КБ ровно по этой причине
 # (см. память gate_bulk_window_threshold_bug.md). 48 КБ — ниже _WINDOW
 # с запасом, ближе к нижней границе «окупается», чем к верхней.
-BULK_THRESHOLD = 48 * 1024
+# Плотный режим (RDPCONN_DENSE=1, опытный): сырой буфер без gate на живом
+# стенде 30.11.2026 довёз записи до 40000 символов (80 КБ UTF-16) с той же
+# задержкой, что и 1024 символа, без ступени на 16 и 32 КБ. Поэтому текстом
+# держим до 96 КБ, выше — файлом. Это не измерено на самом gate.
+BULK_THRESHOLD = (96 if config.DENSE else 48) * 1024
 # Не передавать больше этого одним файлом: дольше перенос — дольше буфер
 # монополизирован (сериализовано, см. docs/roadmap.md 5 — решение владельца:
 # не параллелить файловые переносы), и второй поток дольше ждёт своей очереди.
@@ -122,7 +126,7 @@ _COALESCE_S = 0.15
 # ~13 КБ/с) на одном и том же разогретом канале. Причина — не объём данных
 # и не redirect, а структура цикла: dial_loop's "если нет ответа, но есть
 # свой непереданный хвост — собрать и отправить, не дожидаясь ответа" (см.
-# ветку `_has_tail(pipes) and not transport.paused` в dial_loop) не имела
+# ветку `_fresh_tail(pipes) and not transport.paused` в dial_loop) не имела
 # пары в listen_loop — там единственный путь отправить СЛЕДУЮЩИЙ снимок без
 # ответа от A был через полную тишину (`silence_wait`, не меньше 8 с на
 # реальном буфере, см. main()) с нарастающим бэкоффом, а не короткая
@@ -135,9 +139,20 @@ _EARLY_BACKLOG_WAIT_S = 0.15
 # у шлюза свой потолок, пока текст слота ниже размера, который редирект увозит.
 # Пишем с 40 ячеек. Читаем сразу до 58, иначе чужая ступень выглядит как потеря.
 # 40 ячеек — около 14 тысяч символов. 58 — около 20 тысяч, ниже записи в 16 КБ.
-GATE_CELLS_MIN = 40
-GATE_CELLS_STEP = 6
-GATE_CELLS_MAX = 58
+#
+# Плотный режим: ячейка полного кадра занимает 144 символа вместо 344.
+# Бюджет символов растёт вместе с числом ячеек по той же формуле text_limit:
+# 96 ячеек — 14000 символов, 264 ячейки — 38500 (около 61 КБ полезных данных).
+# Верх 264 держит текст ниже 40000 символов, которые прошли живой сырой замер
+# 30.11.2026 (docs/testing.md 7.8). Ступень 264 — опыт, не измерено на gate.
+if config.DENSE:
+    GATE_CELLS_MIN = 96
+    GATE_CELLS_STEP = 14
+    GATE_CELLS_MAX = 264
+else:
+    GATE_CELLS_MIN = 40
+    GATE_CELLS_STEP = 6
+    GATE_CELLS_MAX = 58
 GATE_CELLS = GATE_CELLS_MAX
 GATE_TEXT_MIN = 14000
 GATE_TEXT_MAX = GATE_TEXT_MIN * GATE_CELLS_MAX // GATE_CELLS_MIN
@@ -145,7 +160,7 @@ GATE_TEXT_MAX = GATE_TEXT_MIN * GATE_CELLS_MAX // GATE_CELLS_MIN
 # поток), а не порог для bulk-режима — тот ниже, см. BULK_THRESHOLD выше по
 # файлу: оно обязано быть меньше этого числа, иначе кандидат на файловую
 # передачу никогда не наберётся.
-_WINDOW = 64 * 1024
+_WINDOW = (128 if config.DENSE else 64) * 1024
 # Без этой проверки правка одной константы без другой тихо возвращает баг
 # 28.11.2026 (найден живым прогоном G6, память gate_bulk_window_threshold_
 # bug.md): to_peer не растёт выше _WINDOW, и кандидат в _bulk_round() на
@@ -184,6 +199,9 @@ class Pipe:
         self.told = False
         self.saw_peer = False
         self.offered = 0
+        # Прошлый снимок кончился раньше байт этого потока: новые байты
+        # туда тоже не влезут, пока ACK не сдвинет base.
+        self.capped = False
         self.touch = time.monotonic()
         self.read_n = 0
         self.wrote_n = 0
@@ -330,7 +348,7 @@ def _frame(seq: app.SeqCounter, op: int, sid: int, body: bytes = b"", offset: in
 
 def _cell_chars(raw: bytes) -> int:
     """Сколько символов ячейка займёт в тексте слота, с запасом на номер."""
-    return 12 + 4 * ((len(raw) + 2) // 3)
+    return clipboard.cell_chars(raw)
 
 
 _BIAS_WINDOW_S = 3.0
@@ -527,12 +545,33 @@ def _save_cached_ceiling(peer_id: str | None, cells: int) -> None:
         pass  # кэш — это только ускорение следующего старта, не часть протокола
 
 
+# Полный снимок в 264 ячейки идёт туда-обратно около секунды, дольше
+# NUDGE_AFTER_S. Потеря — это когда и после повтора подтверждения нет столько
+# времени. Считать потерей сам повтор значило ронять потолок на каждом круге
+# (живой прогон 30.11.2026: 264 ↔ 250, затем вторая потеря и 96).
+_NUDGE_GRACE_S = 2.0
+# «Медленно» и «потеряно» — разные вещи. Живой прогон 30.11.2026 (4 МБ,
+# 447 с вместо 146-200): ответ запаздывал на секунды, а потолок считал это
+# потерей, дважды падал на минимум и там застрял (13 «повторов не доехало»
+# на 96 ячейках). Потеря — это доказательство: собеседник после повтора
+# отвечает, а подтверждение не сдвинулось (он увидел дыру), либо молчит
+# так долго, что это уже не задержка. Всё остальное — медленно, потолок
+# не трогаем.
+# Подтверждение позже этого срока потолок не поднимает, но и не снижает.
+_SLOW_S = 6.0
+# Ни одного кадра от собеседника за столько секунд после снимка — потеря.
+_SILENCE_LOSS_S = 12.0
+
+
 class Ceiling:
     """Сколько ячеек класть в свой снимок.
 
-    Вверх — только полный снимок, который подтвердили. Обычный повтор
-    через 0.94 с потерей не считается. Одна потеря минус 6, вторая подряд
-    без чистого полного снимка — сразу на 40 и до следующей паузы.
+    Вверх — только полный снимок, который подтвердили вовремя (до _SLOW_S).
+    Повтор через 0.94 с сам потерей не считается. Потеря — собеседник
+    ответил после повтора, а подтверждение не сдвинулось, или тишина дольше
+    _SILENCE_LOSS_S. Просто медленный ответ потолок не меняет. Одна потеря
+    минус шаг, вторая подряд без чистого полного снимка — сразу на минимум
+    и до следующей паузы.
     """
 
     def __init__(self, peer_id: str | None = None) -> None:
@@ -541,7 +580,12 @@ class Ceiling:
         self.allow = True
         self.strikes = 0
         self.armed = False
-        self.nudge_seen = False
+        self.nudge_at: float | None = None
+        self.armed_at: float | None = None
+        self.base0: dict[int, int] = {}
+        self.alive = 0
+        self.heard = 0
+        self.slow_said = False
         self.need: dict[int, int] = {}
         self.quiet_since: float | None = None
 
@@ -551,33 +595,82 @@ class Ceiling:
 
     def arm(self, pipes: dict[int, Pipe], transport) -> None:
         self.observe(pipes)
-        self.need = {
+        need = {
             pipe.sid: pipe.offered
             for pipe in pipes.values()
             if pipe.offered > pipe.base
         }
-        self.armed = bool(self.need)
-        self.nudge_seen = False
+        # Тот же снимок, посланный снова, срок ожидания не обнуляет: иначе
+        # повторы маскировали бы тишину.
+        keep = self.armed and bool(need) and need == self.need
+        self.need = need
+        self.armed = bool(need)
+        if not keep:
+            self.armed_at = time.monotonic() if self.armed else None
+            self.base0 = {sid: pipes[sid].base for sid in need}
+            self.alive = 0
+            self.slow_said = False
+        self.nudge_at = None
+        self.heard = 0
         if self.armed:
             transport.on_nudge = self._mark_nudge
 
     def clear(self) -> None:
         self.armed = False
         self.need = {}
-        self.nudge_seen = False
+        self.nudge_at = None
+        self.armed_at = None
+        self.base0 = {}
+        self.alive = 0
+        self.heard = 0
+        self.slow_said = False
+
+    def note_peer(self) -> None:
+        """Пришёл кадр собеседника: он жив, а после повтора — и видел дыру."""
+        if not self.armed:
+            return
+        self.alive += 1
+        if self.nudge_at is not None:
+            self.heard += 1
+
+    def _progress(self, pipes: dict[int, Pipe]) -> bool:
+        """Подтверждение сдвинулось с момента снимка, хоть и не дошло до конца."""
+        for sid in self.need:
+            pipe = pipes.get(sid)
+            if pipe is not None and pipe.base > self.base0.get(sid, pipe.base):
+                return True
+        return False
 
     def observe(self, pipes: dict[int, Pipe]) -> None:
         self._rearm_idle(pipes)
         if not self.armed:
             return
+        now = time.monotonic()
+        waited = now - self.armed_at if self.armed_at is not None else 0.0
         if self._confirmed(pipes):
-            self._raise()
+            if waited > _SLOW_S:
+                self._hold(waited)
+            else:
+                self._raise()
             return
-        if self.nudge_seen:
-            self._drop()
+        if self._progress(pipes):
+            return
+        if (self.nudge_at is not None and now - self.nudge_at >= _NUDGE_GRACE_S
+                and self.heard > 0):
+            self._drop("собеседник ответил, а снимка не получил")
+        elif self.alive == 0 and waited >= _SILENCE_LOSS_S:
+            self._drop(f"от собеседника ни кадра {waited:.0f} с")
+        elif waited >= _SLOW_S and not self.slow_said:
+            self.slow_said = True
+            app.say(f".. ответ запаздывает ({waited:.1f} с), это не потеря, потолок {self.cells} держу")
+
+    def _hold(self, waited: float) -> None:
+        self.clear()
+        app.say(f".. подтверждение через {waited:.1f} с, медленно: потолок {self.cells} не двигаю")
 
     def _mark_nudge(self) -> None:
-        self.nudge_seen = True
+        if self.nudge_at is None:
+            self.nudge_at = time.monotonic()
 
     def _confirmed(self, pipes: dict[int, Pipe]) -> bool:
         for sid, offset in self.need.items():
@@ -596,7 +689,8 @@ class Ceiling:
         _save_cached_ceiling(self.peer_id, self.cells)
         app.say(f".. потолок {old} → {self.cells}, полный снимок подтверждён")
 
-    def _drop(self) -> None:
+    def _drop(self, why: str = "повтор не доехал") -> None:
+        """Потеря с доказательством: why — что именно видели."""
         old = self.cells
         self.clear()
         if self.strikes >= 1:
@@ -605,7 +699,7 @@ class Ceiling:
             self.quiet_since = None
             self.strikes = 0
             _save_cached_ceiling(self.peer_id, self.cells)
-            app.say(f".. потолок {old} → {self.cells}, вторая потеря, жду новую передачу")
+            app.say(f".. потолок {old} → {self.cells}, вторая потеря ({why}), жду новую передачу")
             return
         self.strikes = 1
         self.cells = max(GATE_CELLS_MIN, old - GATE_CELLS_STEP)
@@ -613,7 +707,7 @@ class Ceiling:
             self.allow = False
             self.quiet_since = None
         _save_cached_ceiling(self.peer_id, self.cells)
-        app.say(f".. потолок {old} → {self.cells}, повтор не доехал")
+        app.say(f".. потолок {old} → {self.cells}, потеря: {why}")
 
     def _rearm_idle(self, pipes: dict[int, Pipe]) -> None:
         if self.allow:
@@ -674,11 +768,18 @@ def build_frames(pipes: dict[int, Pipe], seq: app.SeqCounter, drive: bool, reser
             if room > 0:
                 while pos < len(view) and room > 0:
                     chunk = bytes(view[pos:pos + DATA_MAX])
-                    add(_frame(seq, OP_DATA, pipe.sid, chunk, pipe.base + pos))
+                    if not add(_frame(seq, OP_DATA, pipe.sid, chunk, pipe.base + pos)):
+                        break
                     pos += len(chunk)
                 pipe.offered = pipe.base + pos
             if room <= 0:
                 break
+        capped = any(p.base + len(p.to_peer) > p.offered for p in pipes.values())
+        for pipe in pipes.values():
+            pipe.capped = capped
+    else:
+        for pipe in pipes.values():
+            pipe.capped = False
     for pipe in pipes.values():
         if pipe.local_eof and not pipe.to_peer and not pipe.end_sent:
             if add(_frame(seq, OP_END, pipe.sid)):
@@ -1539,6 +1640,17 @@ def _has_tail(pipes: dict[int, Pipe]) -> bool:
     return any(p.base + len(p.to_peer) > p.offered for p in pipes.values())
 
 
+def _fresh_tail(pipes: dict[int, Pipe]) -> bool:
+    """Хвост, ради которого стоит писать, не дожидаясь ответа.
+
+    После полного снимка новый снимок без ACK несёт те же байты под новыми
+    номерами. Собеседник перечитывает его и подтверждает заново, каждая
+    запись снова гонит весь текст через редирект, и круг растёт с секунды
+    до десятков (живой прогон 30.11.2026, 4 и 5 МБ текстом).
+    """
+    return any(not p.capped and p.base + len(p.to_peer) > p.offered for p in pipes.values())
+
+
 def _emit(transport, pipes: dict[int, Pipe], seq: app.SeqCounter, poll: bool,
           bias: Bias | None = None, ceiling: Ceiling | None = None) -> None:
     if ceiling is not None:
@@ -1607,9 +1719,13 @@ def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) ->
                 chronic_warned = False
                 bias.note_peer(frames)
                 apply_frames(pipes, frames, dial=True, transport=transport)
+                ceiling.note_peer()
                 ceiling.observe(pipes)
             continue
-        pause = 0.15 if _has_tail(pipes) else (0.3 if stop.is_set() else wait)
+        pause = 0.15 if _fresh_tail(pipes) else (0.3 if stop.is_set() else wait)
+        if ceiling.armed:
+            # Потеря считается по времени после повтора, observe() нужен вовремя.
+            pause = min(pause, 0.5)
         if _file_ack_held(transport):
             since_sent = time.monotonic() - getattr(transport, "file_ack_hold_at", 0.0)
             pause = min(pause, max(0.05, _FILE_ACK_REPEAT_S - since_sent))
@@ -1619,7 +1735,7 @@ def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) ->
             ceiling.observe(pipes)
             repeat = (_file_ack_repeat_due(transport) and not transport.paused
                       and not getattr(transport, "yielding", False))
-            if repeat or (_has_tail(pipes) and not transport.paused):
+            if repeat or (_fresh_tail(pipes) and not transport.paused):
                 gather(pipes, 0.05, ceiling.cells)
                 _emit(transport, pipes, seq, poll=repeat, bias=bias, ceiling=ceiling)
                 if repeat:
@@ -1629,6 +1745,7 @@ def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) ->
         chronic_warned = False
         bias.note_peer(frames)
         apply_frames(pipes, frames, dial=True, transport=transport)
+        ceiling.note_peer()
         ceiling.observe(pipes)
         if transport.paused:
             continue
@@ -1696,7 +1813,7 @@ def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float):
 
     Нового клиента не держим до конца ожидания: иначе VS Code не дожидается
     ответа прокси и «Повторить» у лимитов ничего не меняет. Симметрично —
-    свежий непереданный хвост (`_has_tail`) после короткого
+    свежий непереданный хвост (`_fresh_tail`) после короткого
     `_EARLY_BACKLOG_WAIT_S` тоже не держим до конца ожидания: это и есть
     асимметрия A↔B, см. комментарий у `_EARLY_BACKLOG_WAIT_S` — без этого
     B мог отправить следующую порцию только получив ответ A или простояв
@@ -1721,7 +1838,7 @@ def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float):
         ):
             fresh = True
             break
-        if _has_tail(pipes):
+        if _fresh_tail(pipes):
             if tail_since is None:
                 tail_since = time.monotonic()
             elif time.monotonic() - tail_since >= _EARLY_BACKLOG_WAIT_S:
@@ -1754,6 +1871,18 @@ def _make_room(pipes: dict[int, Pipe], host: str) -> bool:
     """Один поток на весь буфер. Проверка api вытесняет застрявшую авторизацию."""
     if len(_live(pipes)) < MAX_STREAMS:
         return True
+    # Клиент уже закрыл свою сторону (curl дописал запрос и вышел), а поток
+    # держит слот до END от собеседника. Тёплый поток держит его до _WARM_S
+    # (180 с), и два таких подряд дают 503 на каждый следующий запрос. Читать
+    # такой поток некому, поэтому освобождаем самый давний из них.
+    done = [pipe for pipe in _live(pipes) if pipe.local_eof]
+    if done:
+        victim = min(done, key=lambda pipe: pipe.touch)
+        app.warn(f".. поток {victim.sid}: клиент уже закрылся, освобождаю слот")
+        _meter_close(victim.sid, "клиент закрылся, слот освобождён")
+        _abandon(victim)
+        if len(_live(pipes)) < MAX_STREAMS:
+            return True
     if host != "api.kodacode.ru":
         return False
     others = [pipe for pipe in _live(pipes) if not (pipe.target and pipe.target[0] == "api.kodacode.ru")]
@@ -1857,6 +1986,7 @@ def listen_loop(transport, proxy_host: str, proxy_port: int, stop, wait: float,
                 if reply:
                     bias.note_peer(reply)
                     apply_frames(pipes, reply, dial=False, transport=transport)
+                    ceiling.note_peer()
                     ceiling.observe(pipes)
                 continue
             ceiling.observe(pipes)
@@ -1870,6 +2000,7 @@ def listen_loop(transport, proxy_host: str, proxy_port: int, stop, wait: float,
                 if reply:
                     bias.note_peer(reply)
                     apply_frames(pipes, reply, dial=False, transport=transport)
+                    ceiling.note_peer()
                     ceiling.observe(pipes)
                 else:
                     time.sleep(0.05)
@@ -1922,6 +2053,7 @@ def listen_loop(transport, proxy_host: str, proxy_port: int, stop, wait: float,
             chronic_warned = False
             bias.note_peer(reply)
             apply_frames(pipes, reply, dial=False, transport=transport)
+            ceiling.note_peer()
             ceiling.observe(pipes)
             for pipe in pipes.values():
                 if pipe.failed:

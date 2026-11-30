@@ -1,10 +1,10 @@
 """Изолированный эксперимент, шаг 4 (fileshake_confirmation_win32_tracing_28nov.md,
 28.11.2026): сравнить byte-в-byte запись ТОЙ ЖЕ строки формата
-`RDP1|A:N:base64|...`, которую реально публикует `ClipboardTransport.send()`,
+`RC|A:N:base64|...`, которую реально публикует `ClipboardTransport.send()`,
 но через САМЫЙ ПРОСТОЙ путь записи (`WindowsClipboard().write()` напрямую,
 без `_publish_many()`/истории/nudge/busy-детекции). Если раздобытая этим
 путём строка долетает так же надёжно, как произвольный ASCII в прошлых
-прогонах (8-16с) — дело не в формате `RDP1|...` самом по себе, а в
+прогонах (8-16с) — дело не в формате `RC|...` самом по себе, а в
 сопутствующей логике `_publish_many()`. Если НЕ долетает — дело в самой
 строке (длина/base64/символ `|`).
 
@@ -184,12 +184,12 @@ def cmd_wait(args: argparse.Namespace) -> int:
         if text != last:
             t = time.monotonic() - t0
             print(f">> t={t:6.1f}с новый текст: {text!r}", flush=True)
-            if text and "RDP1" in text:
-                print(">> УСПЕХ: дошла RDP1-строка", flush=True)
+            if text and text.startswith(cb.PREFIX + "|"):
+                print(">> УСПЕХ: дошла строка слота", flush=True)
                 return 0
             last = text
         time.sleep(args.poll)
-    print(f">> ПРОВАЛ: RDP1-строка не появилась за {args.duration:g} с", flush=True)
+    print(f">> ПРОВАЛ: строка слота не появилась за {args.duration:g} с", flush=True)
     return 1
 
 

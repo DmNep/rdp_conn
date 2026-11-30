@@ -26,7 +26,7 @@ def check(name, ok, detail=""):
 
 def cell(who, num, raw):
     b64 = base64.b64encode(raw).decode("ascii")
-    return f"RDP1|{who}:{num}:{b64}"
+    return f"{cb.PREFIX}|{who}:{num}:{b64}"
 
 
 secret = "SECRET-PROMPT"

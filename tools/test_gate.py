@@ -72,6 +72,45 @@ def start_server() -> int:
     return port
 
 
+def start_big_server(body: bytes) -> int:
+    port = free_port()
+    ready = threading.Event()
+
+    def run() -> None:
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(1)
+        srv.settimeout(8)
+        ready.set()
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            srv.close()
+            return
+        conn.settimeout(60)
+        data = b""
+        try:
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(1024)
+                if not chunk:
+                    break
+                data += chunk
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body)
+                + body
+            )
+        except OSError:
+            pass
+        finally:
+            conn.close()
+            srv.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    ready.wait(2)
+    return port
+
+
 def start_gate(wait: float = 2.0):
     cb.MemoryClipboard.reset()
     dial = cb.ClipboardTransport(cb.MemoryClipboard(), peer_id="A")
@@ -248,6 +287,78 @@ def main() -> int:
     finally:
         srv.close()
         transport.close()
+
+    print("=== 6. polnyi snimok bez ACK ne povtoryaetsya ===")
+    cells = gate.GATE_CELLS_MIN
+    seq = gate.app.SeqCounter(1)
+    pipe = gate.Pipe(1)
+    pipe.to_peer.extend(b"y" * (gate.DATA_MAX * (cells + 10)))
+    pipes = {1: pipe}
+    frames = gate.build_frames(pipes, seq, drive=False, cells=cells)
+    check("snimok upersya v potolok", pipe.capped and gate._has_tail(pipes),
+          f"frames={len(frames)} offered={pipe.offered}")
+    check("khvost ne svezhii", not gate._fresh_tail(pipes))
+    pipe.to_peer.extend(b"z" * 100)
+    check("novye bajty tozhe zhdut ACK", not gate._fresh_tail(pipes))
+    ack = gate.pack(gate.OP_ACK, 1, offset=pipe.offered)
+    gate.apply_frames(pipes, [gate.framing.Frame(gate.config.NOTE, 0, ack)], dial=True)
+    gate.build_frames(pipes, seq, drive=False, cells=cells)
+    check("posle ACK ostatok vlez", not pipe.capped and not gate._has_tail(pipes),
+          f"left={len(pipe.to_peer)} offered={pipe.offered} base={pipe.base}")
+    pipe.to_peer.extend(b"w" * 100)
+    check("khvost posle nepolnogo snimka svezhii", gate._fresh_tail(pipes))
+    pipe.to_peer.extend(b"y" * (gate.DATA_MAX * (cells + 10)))
+    gate.build_frames(pipes, seq, drive=False, yield_turn=True, cells=cells)
+    check("ustupka khoda ne derzhit khvost", not pipe.capped and gate._fresh_tail(pipes))
+
+    cb.MemoryClipboard.reset()
+    transport = cb.ClipboardTransport(cb.MemoryClipboard(), peer_id="B", auto_pause=False)
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.setblocking(False)
+    try:
+        pipe = gate.Pipe(1)
+        pipe.mode = "http"
+        pipe.opened = True
+        pipe.to_peer.extend(b"x" * (gate.DATA_MAX * (cells + 10)))
+        gate.build_frames({1: pipe}, seq, drive=False, cells=cells)
+        started = time.monotonic()
+        _nxt, frames, fresh = gate._wait_reply(transport, srv, {1: pipe}, 1, 0.6)
+        elapsed = time.monotonic() - started
+        check(
+            "polnyi snimok zhdet otvet",
+            (not fresh) and not frames and elapsed >= 0.55,
+            f"{elapsed:.2f}s fresh={fresh}",
+        )
+    finally:
+        srv.close()
+        transport.close()
+
+    print("=== 7. bol'shoi otvet neskol'kimi polnymi snimkami ===")
+    body = os.urandom(gate.DATA_MAX * gate.GATE_CELLS_MAX * 4 + 777)
+    origin = start_big_server(body)
+    stop, proxy, dial, listen, threads = start_gate()
+    try:
+        client = socket.create_connection(("127.0.0.1", proxy), timeout=5)
+        client.sendall(
+            f"GET http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"Connection: close\r\n\r\n".encode()
+        )
+        client.settimeout(60)
+        got = b""
+        started = time.monotonic()
+        while time.monotonic() - started < 60:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            got += chunk
+        client.close()
+        head, _, rest = got.partition(b"\r\n\r\n")
+        check("telo tseloe", rest == body,
+              f"{len(rest)}/{len(body)} za {time.monotonic() - started:.1f}s")
+    finally:
+        stop_gate(stop, dial, listen, threads)
 
     print("RESULT:", "ALL GREEN" if _failed == 0 else f"{_failed} FAILED")
     return 1 if _failed else 0
