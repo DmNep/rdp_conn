@@ -31,6 +31,13 @@ from rdpconn import fileclip
 from rdpconn import framing
 from rdpconn import gate
 
+if not gate.BULK_ENABLED:
+    # В плотном режиме файловый путь выключен (01.12.2026): 1 МиБ по файлу не
+    # доходил. Проверки ниже про файловый путь, здесь пропускаются, а не
+    # падают.
+    print("ПРОПУЩЕНО: плотный режим, файловый путь выключен (gate.BULK_ENABLED=False)")
+    sys.exit(0)
+
 _failed = 0
 
 

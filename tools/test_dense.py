@@ -174,9 +174,10 @@ check("полная ячейка 144 символа", cost == 144, str(cost))
 for cells in range(gate.GATE_CELLS_MIN, gate.GATE_CELLS_MAX + 1, gate.GATE_CELLS_STEP):
     check(f"{cells} полных ячеек влезают в текст ступени",
           cells * cost <= gate.text_limit(cells), f"{cells * cost} / {gate.text_limit(cells)}")
-check("порог файла 96 КиБ, окно 128 КиБ",
-      gate.BULK_THRESHOLD == 96 * 1024 and gate._WINDOW == 128 * 1024)
+check("порог файла 256 КиБ, окно 320 КиБ",
+      gate.BULK_THRESHOLD == 256 * 1024 and gate._WINDOW == 320 * 1024)
 check("порог ниже окна", gate.BULK_THRESHOLD < gate._WINDOW)
+check("в плотном режиме файл выключен", gate.BULK_ENABLED is False)
 data = gate.DATA_MAX * gate.GATE_CELLS_MAX
 check("данных на полный снимок около 139 КБ", 138000 < data < 140000, f"{data} байт")
 
