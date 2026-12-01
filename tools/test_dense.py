@@ -159,27 +159,27 @@ check("битая плотная ячейка пропущена", len(list(moni
     cb.PREFIX + "|X:1:" + dense.encode(frame)[:-1] + "A|X:2:" + dense.encode(b"ok")))) == 1)
 
 print("=== 9. gate: константы плотного режима ===")
-check("ступени 96..600 шаг 14",
-      (gate.GATE_CELLS_MIN, gate.GATE_CELLS_STEP, gate.GATE_CELLS_MAX) == (96, 14, 600))
+check("ступени 96..544 шаг 14",
+      (gate.GATE_CELLS_MIN, gate.GATE_CELLS_STEP, gate.GATE_CELLS_MAX) == (96, 14, 544))
 check("приёмник читает не меньше потолка", gate.GATE_RECV_CELLS >= gate.GATE_CELLS_MAX)
 check("лестница сходится в максимум",
       (gate.GATE_CELLS_MAX - gate.GATE_CELLS_MIN) % gate.GATE_CELLS_STEP == 0)
 check("текст на минимальной ступени 14000", gate.text_limit(gate.GATE_CELLS_MIN) == 14000)
-check("текст на максимальной ступени 87500 символов",
-      gate.text_limit(gate.GATE_CELLS_MAX) == 87500, str(gate.text_limit(gate.GATE_CELLS_MAX)))
-check("текст на максимальной ступени не больше 90000 (на gate проверено 80036)",
-      gate.text_limit(gate.GATE_CELLS_MAX) <= 90000)
+check("текст на максимальной ступени 79333 символа",
+      gate.text_limit(gate.GATE_CELLS_MAX) == 79333, str(gate.text_limit(gate.GATE_CELLS_MAX)))
+check("текст на максимальной ступени не больше 80000 (граница подтверждения ~85 тыс.)",
+      gate.text_limit(gate.GATE_CELLS_MAX) <= 80000)
 cost = gate._cell_chars(b"\0" * 247)
 check("полная ячейка 144 символа", cost == 144, str(cost))
 for cells in range(gate.GATE_CELLS_MIN, gate.GATE_CELLS_MAX + 1, gate.GATE_CELLS_STEP):
     check(f"{cells} полных ячеек влезают в текст ступени",
           cells * cost <= gate.text_limit(cells), f"{cells * cost} / {gate.text_limit(cells)}")
-check("порог файла 256 КиБ, окно 320 КиБ",
-      gate.BULK_THRESHOLD == 256 * 1024 and gate._WINDOW == 320 * 1024)
+check("порог 96 КиБ, окно 128 КиБ (окно 320 КиБ давало 4 МиБ за 214-354 с)",
+      gate.BULK_THRESHOLD == 96 * 1024 and gate._WINDOW == 128 * 1024)
 check("порог ниже окна", gate.BULK_THRESHOLD < gate._WINDOW)
 check("в плотном режиме файл выключен", gate.BULK_ENABLED is False)
 data = gate.DATA_MAX * gate.GATE_CELLS_MAX
-check("данных на полный снимок около 139 КБ", 138000 < data < 140000, f"{data} байт")
+check("данных на полный снимок около 125 КБ", 125000 < data < 126000, f"{data} байт")
 
 print()
 if fails:

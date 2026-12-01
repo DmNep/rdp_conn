@@ -87,24 +87,29 @@ def main() -> int:
     check("на сорока подъём закрыт", ceiling.allow is False)
 
     ceiling.allow = True
-    ceiling.cells = 52
-    ceiling.strikes = 0
+    ceiling.cells = 58
     ceiling.arm({1: Pipe(1, 0, 10)}, transport)
     ceiling.nudge_at = time.monotonic() - gate._NUDGE_GRACE_S
     ceiling.heard = 1
     ceiling.observe({1: Pipe(1, 0, 10)})
-    check("первая потеря с 52 на 46", ceiling.cells == 46 and ceiling.strikes == 1)
+    check("первая потеря с 58 на 52", ceiling.cells == 52, str(ceiling.cells))
     ceiling.arm({1: Pipe(1, 0, 10)}, transport)
     ceiling.nudge_at = time.monotonic() - gate._NUDGE_GRACE_S
     ceiling.heard = 1
     ceiling.observe({1: Pipe(1, 0, 10)})
-    check("вторая потеря сразу на 40", ceiling.cells == GATE_CELLS_MIN and ceiling.allow is False)
+    check("вторая потеря подряд — ещё ступень 52 на 46, не минимум",
+          ceiling.cells == 46 and ceiling.allow, str(ceiling.cells))
+    ceiling.arm({1: Pipe(1, 0, 10)}, transport)
+    ceiling.nudge_at = time.monotonic() - gate._NUDGE_GRACE_S
+    ceiling.heard = 1
+    ceiling.observe({1: Pipe(1, 0, 10)})
+    check("потеря, доведшая до минимума, закрывает подъём",
+          ceiling.cells == GATE_CELLS_MIN and ceiling.allow is False, str(ceiling.cells))
 
     # --- медленно не равно потеряно ---
     ceiling.clear()
     ceiling.allow = True
     ceiling.cells = 52
-    ceiling.strikes = 0
 
     slow = Pipe(1, 0, 50)
     ceiling.arm({1: slow}, transport)
@@ -112,31 +117,52 @@ def main() -> int:
     ceiling.nudge_at = time.monotonic() - gate._NUDGE_GRACE_S - 1
     ceiling.observe({1: slow})
     check("повтор был, ответа нет, тишина ещё короткая — не потеря",
-          ceiling.cells == 52 and ceiling.strikes == 0 and ceiling.armed, str(ceiling.cells))
+          ceiling.cells == 52 and ceiling.armed, str(ceiling.cells))
 
     ceiling.note_peer()
     slow.base = 20
     ceiling.observe({1: slow})
     check("подтверждение сдвинулось — собеседник данные видит, не потеря",
-          ceiling.cells == 52 and ceiling.strikes == 0 and ceiling.armed, str(ceiling.cells))
+          ceiling.cells == 52 and ceiling.armed, str(ceiling.cells))
     slow.base = 50
     ceiling.observe({1: slow})
     check("дошло до конца вовремя — поднимает", ceiling.cells == 58, str(ceiling.cells))
 
+    # --- медленное подтверждение между двумя потерями не сводит к минимуму ---
+    ceiling.clear()
+    ceiling.allow = True
+    ceiling.cells = 58
+    ceiling.arm({1: Pipe(1, 0, 10)}, transport)
+    ceiling.nudge_at = time.monotonic() - gate._NUDGE_GRACE_S
+    ceiling.heard = 1
+    ceiling.observe({1: Pipe(1, 0, 10)})
+    check("потеря 58 -> 52", ceiling.cells == 52, str(ceiling.cells))
+    held = Pipe(1, 0, 10)
+    ceiling.arm({1: held}, transport)
+    ceiling.armed_at = time.monotonic() - gate._SLOW_S - 1
+    held.base = 10
+    ceiling.observe({1: held})
+    check("медленное подтверждение держит 52",
+          ceiling.cells == 52)
+    ceiling.arm({1: Pipe(1, 0, 10)}, transport)
+    ceiling.nudge_at = time.monotonic() - gate._NUDGE_GRACE_S
+    ceiling.heard = 1
+    ceiling.observe({1: Pipe(1, 0, 10)})
+    check("потеря после медленного подтверждения — ступень, не минимум",
+          ceiling.cells == 46 and ceiling.allow, str(ceiling.cells))
+
     ceiling.clear()
     ceiling.cells = 52
-    ceiling.strikes = 0
     tardy = Pipe(1, 0, 50)
     ceiling.arm({1: tardy}, transport)
     ceiling.armed_at = time.monotonic() - gate._SLOW_S - 1
     tardy.base = 50
     ceiling.observe({1: tardy})
     check("подтверждение позже срока — потолок держим, не растёт и не падает",
-          ceiling.cells == 52 and ceiling.strikes == 0 and not ceiling.armed, str(ceiling.cells))
+          ceiling.cells == 52 and not ceiling.armed, str(ceiling.cells))
 
     ceiling.clear()
     ceiling.cells = 52
-    ceiling.strikes = 0
     mute = Pipe(1, 0, 50)
     ceiling.arm({1: mute}, transport)
     ceiling.armed_at = time.monotonic() - gate._SILENCE_LOSS_S + 3
@@ -144,19 +170,18 @@ def main() -> int:
     check("тишина короче порога — не потеря", ceiling.cells == 52 and ceiling.armed)
     ceiling.armed_at = time.monotonic() - gate._SILENCE_LOSS_S - 1
     ceiling.observe({1: mute})
-    check("ни кадра дольше порога — потеря", ceiling.cells == 46 and ceiling.strikes == 1,
+    check("ни кадра дольше порога — потеря", ceiling.cells == 46,
           str(ceiling.cells))
 
     ceiling.clear()
     ceiling.cells = 52
-    ceiling.strikes = 0
     chatty = Pipe(1, 0, 50)
     ceiling.arm({1: chatty}, transport)
     ceiling.note_peer()  # собеседник жив: кадр пришёл до повтора
     ceiling.armed_at = time.monotonic() - gate._SILENCE_LOSS_S - 1
     ceiling.observe({1: chatty})
     check("собеседник жив, повтора ещё не было — тишиной не считается",
-          ceiling.cells == 52 and ceiling.strikes == 0, str(ceiling.cells))
+          ceiling.cells == 52, str(ceiling.cells))
 
     ceiling.clear()
     rep = Pipe(1, 0, 50)
@@ -173,7 +198,6 @@ def main() -> int:
 
     ceiling.allow = True
     ceiling.cells = 40
-    ceiling.strikes = 0
     for _ in range(5):
         pending = Pipe(1, 0, 20)
         ceiling.arm({1: pending}, transport)
