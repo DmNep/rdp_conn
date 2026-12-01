@@ -212,7 +212,7 @@ GATE_TEXT_MAX = GATE_TEXT_MIN * GATE_CELLS_MAX // GATE_CELLS_MIN
 # 256 КиБ даёт 38 с, sha256 сходится (трасса i256). Меняется переменной
 # RDPCONN_GATE_WINDOW_KIB без правки кода.
 _WINDOW = int(os.environ.get("RDPCONN_GATE_WINDOW_KIB",
-                             256 if config.DENSE else 64)) * 1024
+                             512 if config.DENSE else 64)) * 1024
 # Без этой проверки правка одной константы без другой тихо возвращает баг
 # 28.11.2026 (найден живым прогоном G6, память gate_bulk_window_threshold_
 # bug.md): to_peer не растёт выше _WINDOW, и кандидат в _bulk_round() на
@@ -1402,8 +1402,8 @@ def _bulk_round(transport, pipes: dict[int, Pipe], seq: app.SeqCounter, dial: bo
 
 # Сколько байт за один recv() забирает _pull(). pump() зовут раз в 10–50 мс,
 # при 8 КиБ на вызов за запись уходило не больше ~96 КиБ (12 вызовов),
-# независимо от окна. 64 КиБ: текст 4 МиБ 37 → 28 с, хеш A → B 52 → 33 с.
-_PULL_MAX = max(1, int(os.environ.get("RDPCONN_GATE_PULL_KIB", 64))) * 1024
+# независимо от окна. 64 КиБ: текст 4 МиБ 37 → 28 с, хеш A → B 52 → 33 с;\n# 256 КиБ вместе с окном 512 КиБ: текст 4 МиБ 14 с.
+_PULL_MAX = max(1, int(os.environ.get("RDPCONN_GATE_PULL_KIB", 256))) * 1024
 
 
 def _pull(pipe: Pipe) -> None:
