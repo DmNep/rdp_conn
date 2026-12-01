@@ -621,6 +621,8 @@ class Ceiling:
         # Тот же снимок, посланный снова, срок ожидания не обнуляет: иначе
         # повторы маскировали бы тишину.
         keep = self.armed and bool(need) and need == self.need
+        app.trace("ceiling-arm", need=len(need), keep=keep, cells=self.cells,
+                  backlog=_backlog(pipes))
         self.need = need
         self.armed = bool(need)
         if not keep:
@@ -665,6 +667,9 @@ class Ceiling:
             return
         now = time.monotonic()
         waited = now - self.armed_at if self.armed_at is not None else 0.0
+        app.trace("ceiling-observe", waited=round(waited, 2), alive=self.alive,
+                  heard=self.heard, nudged=self.nudge_at is not None, cells=self.cells,
+                  confirmed=self._confirmed(pipes), progress=self._progress(pipes))
         if self._confirmed(pipes):
             if waited > _SLOW_S:
                 self._hold(waited)
@@ -713,6 +718,7 @@ class Ceiling:
         закрывает подъём до паузы (_rearm_idle), как и раньше.
         """
         old = self.cells
+        app.trace("ceiling-drop", why=why, cells=old)
         self.clear()
         self.cells = max(GATE_CELLS_MIN, old - GATE_CELLS_STEP)
         if self.cells == GATE_CELLS_MIN:
@@ -1698,6 +1704,22 @@ def _emit(transport, pipes: dict[int, Pipe], seq: app.SeqCounter, poll: bool,
         app.warn(f"?? ответ шлюза не ушёл: {fail}")
 
 
+def _drain_before_ack(transport, pipes: dict[int, Pipe], bias: Bias, ceiling: Ceiling) -> None:
+    """Забрать уже лежащие в слоте кадры до сборки ACK.
+
+    Публикация читает слот и принимает чужие кадры в очередь, но подтверждение
+    уже собрано до этой записи. Без этого ACK отставал на круг: гость заново
+    слал окно, которое мы приняли, и каждый второй снимок был без новых кадров
+    (замер 01.12.2026, B → A 4 МиБ: 55% записей повторные).
+    """
+    frames = recv_snapshot(transport, 0.0)
+    if frames:
+        bias.note_peer(frames)
+        apply_frames(pipes, frames, dial=True, transport=transport)
+        ceiling.note_peer()
+        ceiling.observe(pipes)
+
+
 def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) -> None:
     monitor.bind(face)
     _arm_pause(transport)
@@ -1752,6 +1774,7 @@ def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) ->
             if repeat or (_fresh_tail(pipes) and not transport.paused):
                 app.trace("gate-dial-emit", reason="repeat" if repeat else "tail")
                 gather(pipes, 0.05, ceiling.cells)
+                _drain_before_ack(transport, pipes, bias, ceiling)
                 _emit(transport, pipes, seq, poll=repeat, bias=bias, ceiling=ceiling)
                 if repeat:
                     transport.file_ack_hold_at = time.monotonic()
@@ -1773,6 +1796,7 @@ def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) ->
         _finish_connect(pipes)
         app.trace("gate-dial-emit", reason="reply", cells=len(frames),
                   bytes=sum(len(frame.payload) for frame in frames))
+        _drain_before_ack(transport, pipes, bias, ceiling)
         _emit(transport, pipes, seq, poll=True, bias=bias, ceiling=ceiling)
 
 
@@ -1825,7 +1849,7 @@ def _parse_request(head: bytes, rest: bytes):
     return "http", parts.hostname, port, rewritten, b""
 
 
-def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float):
+def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float, on_tick=None):
     """Ждать снимок и при этом принимать новые соединения прокси.
 
     Нового клиента не держим до конца ожидания: иначе VS Code не дожидается
@@ -1847,6 +1871,10 @@ def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float):
     while True:
         nxt = _accept(srv, pipes, nxt)
         pump(pipes, dial=False)
+        # Проверка потери идёт здесь, а не только после выхода из ожидания:
+        # иначе при долгой тишине (бэкофф до 60 с) потеря не видна вовсе.
+        if on_tick is not None:
+            on_tick()
         if frames:
             break
         if any(
@@ -2041,7 +2069,8 @@ def listen_loop(transport, proxy_host: str, proxy_port: int, stop, wait: float,
             wait_for = silence_wait
             if _file_ack_held(transport):
                 wait_for = min(silence_wait, _FILE_ACK_REPEAT_S)
-            nxt, reply, fresh = _wait_reply(transport, srv, pipes, nxt, wait_for)
+            nxt, reply, fresh = _wait_reply(transport, srv, pipes, nxt, wait_for,
+                                            on_tick=lambda: ceiling.observe(pipes))
             if not reply:
                 if _file_ack_held(transport) and wait_for < silence_wait:
                     continue
