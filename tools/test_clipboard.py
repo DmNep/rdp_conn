@@ -251,16 +251,17 @@ side = cb.ClipboardTransport(cb.MemoryClipboard(), peer_id="B")
 for raw in burst:
     side.send(raw)
 text = cb.MemoryClipboard().read() or ""
-missing = [raw for raw in burst if base64.b64encode(raw).decode("ascii") not in text]
+# В слоте лежит cell_encode (base64 или плотный алфавит), не сырой b64.
+missing = [raw for raw in burst if cb.cell_encode(raw) not in text]
 check("ves otvet viden v slote", not missing,
       f"poteryano {len(missing)} iz {len(burst)}, slots={cb.HISTORY_SLOTS}")
 side.send(framing.pong(1))
-ack_b64 = base64.b64encode(burst[0]).decode("ascii")
+ack_cell = cb.cell_encode(burst[0])
 check("sluzhebnaya yacheyka ne vytesnyaet ACK",
-      ack_b64 in (cb.MemoryClipboard().read() or ""))
+      ack_cell in (cb.MemoryClipboard().read() or ""))
 side.send(framing.pong(2))
 check("za predelom istorii ACK uzhe ne obyazan lezhat",
-      ack_b64 not in (cb.MemoryClipboard().read() or ""))
+      ack_cell not in (cb.MemoryClipboard().read() or ""))
 side.close()
 
 print("=== 3l. otvet pishhetsya odnoi zapisyu ===")
@@ -284,7 +285,7 @@ writer = cb.ClipboardTransport(store, peer_id="B")
 reader = cb.ClipboardTransport(store, peer_id="A")
 writer.send_many(burst)
 text = store.read() or ""
-missing = [raw for raw in burst if base64.b64encode(raw).decode("ascii") not in text]
+missing = [raw for raw in burst if cb.cell_encode(raw) not in text]
 check("odna zapis na ves otvet", Counting.writes == 1, f"writes={Counting.writes}")
 check("vse kadry v etoi zapisi", not missing, f"net {len(missing)}")
 got = []
@@ -308,10 +309,10 @@ while peer.receive(timeout=0.05) is not None:
     pass
 side.send_many(new)
 text = cb.MemoryClipboard().read() or ""
-old_b64 = base64.b64encode(old[1]).decode("ascii")
-new_b64 = base64.b64encode(new[1]).decode("ascii")
-check("staryy NOTE ne v novoi zapisi", old_b64 not in text)
-check("novyy NOTE v zapisi", new_b64 in text)
+old_cell = cb.cell_encode(old[1])
+new_cell = cb.cell_encode(new[1])
+check("staryy NOTE ne v novoi zapisi", old_cell not in text)
+check("novyy NOTE v zapisi", new_cell in text)
 got = []
 while True:
     item = peer.receive(timeout=0.05)
@@ -427,10 +428,10 @@ check("B prinyal", b.receive(timeout=0.2) == cases[2][1])
 a.pause()
 a.resume()   # v slote nash kadr -> restore ego kladet obratno
 slotted = cb.MemoryClipboard().read()
-# Merge-format: svoya yaichek "A:<nomer>:<base64>", pri etom nomer vyse
+# Merge-format: svoya yaichek "A:<nomer>:<cell_encode>", pri etom nomer vyse
 # pervogo (restore publikuetsya kak novyi kadrovyi nomer, a ne povtor).
 check("slot opyat nash", slotted is not None and slotted.startswith(cb.PREFIX + "|A:")
-      and base64.b64encode(cases[2][1]).decode("ascii") in slotted,
+      and cb.cell_encode(cases[2][1]) in slotted,
       repr(slotted)[:40])
 check("B vnov prinyal posle restore", b.receive(timeout=0.2) == cases[2][1])
 a.close(); b.close()

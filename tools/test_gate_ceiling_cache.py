@@ -40,13 +40,15 @@ try:
     c = gate.Ceiling(peer_id="A")
     check("Ceiling() без кэша стартует с минимума", c.cells == gate.GATE_CELLS_MIN, c.cells)
 
+    # Значение внутри [MIN, MAX] текущего режима (обычный или DENSE).
+    cached = gate.GATE_CELLS_MIN + 2 * gate.GATE_CELLS_STEP
     print("=== 2. _save/_load -- round-trip ===")
-    gate._save_cached_ceiling("A", 52)
-    check("значение сохранилось и прочиталось", gate._load_cached_ceiling("A") == 52)
+    gate._save_cached_ceiling("A", cached)
+    check("значение сохранилось и прочиталось", gate._load_cached_ceiling("A") == cached)
 
     print("=== 3. Ceiling() подхватывает кэш того же peer_id ===")
     c2 = gate.Ceiling(peer_id="A")
-    check("стартует с кэша, не с минимума", c2.cells == 52, c2.cells)
+    check("стартует с кэша, не с минимума", c2.cells == cached, c2.cells)
 
     print("=== 4. разные peer_id не делят кэш ===")
     check("у 'B' своего кэша ещё нет", gate._load_cached_ceiling("B") is None)
