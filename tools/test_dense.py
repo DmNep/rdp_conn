@@ -159,15 +159,16 @@ check("битая плотная ячейка пропущена", len(list(moni
     cb.PREFIX + "|X:1:" + dense.encode(frame)[:-1] + "A|X:2:" + dense.encode(b"ok")))) == 1)
 
 print("=== 9. gate: константы плотного режима ===")
-check("ступени 96..264 шаг 14",
-      (gate.GATE_CELLS_MIN, gate.GATE_CELLS_STEP, gate.GATE_CELLS_MAX) == (96, 14, 264))
+check("ступени 96..600 шаг 14",
+      (gate.GATE_CELLS_MIN, gate.GATE_CELLS_STEP, gate.GATE_CELLS_MAX) == (96, 14, 600))
+check("приёмник читает не меньше потолка", gate.GATE_RECV_CELLS >= gate.GATE_CELLS_MAX)
 check("лестница сходится в максимум",
       (gate.GATE_CELLS_MAX - gate.GATE_CELLS_MIN) % gate.GATE_CELLS_STEP == 0)
 check("текст на минимальной ступени 14000", gate.text_limit(gate.GATE_CELLS_MIN) == 14000)
-check("текст на максимальной ступени 38500 символов",
-      gate.text_limit(gate.GATE_CELLS_MAX) == 38500, str(gate.text_limit(gate.GATE_CELLS_MAX)))
-check("текст на максимальной ступени не больше 40000 (проверено сырым замером)",
-      gate.text_limit(gate.GATE_CELLS_MAX) <= 40000)
+check("текст на максимальной ступени 87500 символов",
+      gate.text_limit(gate.GATE_CELLS_MAX) == 87500, str(gate.text_limit(gate.GATE_CELLS_MAX)))
+check("текст на максимальной ступени не больше 90000 (на gate проверено 80036)",
+      gate.text_limit(gate.GATE_CELLS_MAX) <= 90000)
 cost = gate._cell_chars(b"\0" * 247)
 check("полная ячейка 144 символа", cost == 144, str(cost))
 for cells in range(gate.GATE_CELLS_MIN, gate.GATE_CELLS_MAX + 1, gate.GATE_CELLS_STEP):
@@ -177,7 +178,7 @@ check("порог файла 96 КиБ, окно 128 КиБ",
       gate.BULK_THRESHOLD == 96 * 1024 and gate._WINDOW == 128 * 1024)
 check("порог ниже окна", gate.BULK_THRESHOLD < gate._WINDOW)
 data = gate.DATA_MAX * gate.GATE_CELLS_MAX
-check("данных на полный снимок около 61 КБ", 60000 < data < 62000, f"{data} байт")
+check("данных на полный снимок около 139 КБ", 138000 < data < 140000, f"{data} байт")
 
 print()
 if fails:
