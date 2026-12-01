@@ -330,6 +330,20 @@ def unpack(payload: bytes):
     return op, sid, 0, payload[5:]
 
 
+# Шум (хеши, сжатые файлы) zlib не берёт ни на 4096, ни на 512 байт, а четыре
+# попытки на каждую из 544 ячеек стоили ~0.13 с на снимок (0.2 с на гостевой
+# ВМ). У случайных 512 байт ~220 разных значений, у текста, JSON и base64
+# заметно меньше. Порог 192 и выше: не жмётся до 231 байт ячейки.
+_NOISE_PROBE = 512
+_NOISE_DISTINCT = int(os.environ.get("RDPCONN_GATE_NOISE_DISTINCT", 192))
+
+
+def _looks_incompressible(view: memoryview, pos: int, left: int) -> bool:
+    if left < _NOISE_PROBE or _NOISE_DISTINCT <= 0:
+        return False
+    return len(set(view[pos:pos + _NOISE_PROBE])) >= _NOISE_DISTINCT
+
+
 def _zlib_body(plain: bytes) -> bytes | None:
     """Сжать plain в один кадр, если выигрыш есть и влезает в DATA_MAX."""
     if not GATE_ZLIB or len(plain) < 64:
@@ -847,7 +861,7 @@ def build_frames(pipes: dict[int, Pipe], seq: app.SeqCounter, drive: bool, reser
                     left = len(view) - pos
                     raw = None
                     advance = 0
-                    if GATE_ZLIB and left >= 64:
+                    if GATE_ZLIB and left >= 64 and not _looks_incompressible(view, pos, left):
                         for plain_n in _ZLIB_PLAIN_TRY:
                             if plain_n > left:
                                 continue
@@ -1822,6 +1836,12 @@ def _drain_before_ack(transport, pipes: dict[int, Pipe], bias: Bias, ceiling: Ce
         ceiling.observe(pipes)
 
 
+# Снимок из стольких ячеек и больше считается потоком к нам. RDPCONN_GATE_GATHER_BULK_S=0.3
+# возвращает прежнюю паузу.
+_BULK_RECV_CELLS = 64
+_GATHER_BULK_S = float(os.environ.get("RDPCONN_GATE_GATHER_BULK_S", 0.05))
+
+
 def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) -> None:
     monitor.bind(face)
     _arm_pause(transport)
@@ -1894,7 +1914,10 @@ def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) ->
         while time.monotonic() < end and any(p.connecting for p in pipes.values()):
             time.sleep(0.02)
             _finish_connect(pipes)
-        gather(pipes, 0.3, ceiling.cells)
+        # Пришёл большой снимок: мы приёмник потока, ждать у локального сокета
+        # нечего, и 0.3 с тишины были бы чистой потерей круга (хеш B → A).
+        gather(pipes, _GATHER_BULK_S if len(frames) >= _BULK_RECV_CELLS else 0.3,
+               ceiling.cells)
         _finish_connect(pipes)
         app.trace("gate-dial-emit", reason="reply", cells=len(frames),
                   bytes=sum(len(frame.payload) for frame in frames))

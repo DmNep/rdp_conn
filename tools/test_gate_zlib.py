@@ -94,6 +94,48 @@ def main() -> int:
     check("байты совпали", bytes(peer.to_sock) == bytes(src.to_peer[:peer.local_got]),
           f"n={len(peer.to_sock)}")
 
+    print("=== шум не доходит до zlib, текст и смесь доходят ===")
+    import hashlib as _h
+    calls = {"n": 0}
+    real = gate._zlib_body
+
+    def counting(plain):
+        calls["n"] += 1
+        return real(plain)
+
+    noise = bytearray()
+    while len(noise) < 65536:
+        noise.extend(_h.sha256(len(noise).to_bytes(4, "little")).digest())
+    gate._zlib_body = counting
+    try:
+        pipe = Pipe(5)
+        pipe.to_peer = bytearray(noise)
+        frames = gate.build_frames({5: pipe}, app.SeqCounter(1), drive=True, cells=200)
+        check("шум: zlib не вызывали", calls["n"] == 0, f"вызовов={calls['n']}")
+        check("шум: ушёл DATA", any(o[0] == gate.OP_DATA for o in _ops_from_frames(frames)))
+        check("шум: байты на месте",
+              b"".join(o[3] for o in _ops_from_frames(frames) if o[0] == gate.OP_DATA)
+              == bytes(noise[:sum(len(o[3]) for o in _ops_from_frames(frames) if o[0] == gate.OP_DATA)]))
+
+        calls["n"] = 0
+        pipe = Pipe(6)
+        pipe.to_peer = bytearray(b'{"id": 12345, "name": "alpha", "tags": ["a", "b"]}\n' * 400)
+        frames = gate.build_frames({6: pipe}, app.SeqCounter(1), drive=True, cells=40)
+        check("текст: zlib вызывали", calls["n"] > 0, f"вызовов={calls['n']}")
+        check("текст: есть ZDATA", any(o[0] == gate.OP_ZDATA for o in _ops_from_frames(frames)))
+
+        # Смесь: 512 байт шума, потом текст. Шум идёт DATA, текст жмётся.
+        calls["n"] = 0
+        pipe = Pipe(7)
+        pipe.to_peer = bytearray(noise[:2048]) + bytearray(b"hello world " * 600)
+        frames = gate.build_frames({7: pipe}, app.SeqCounter(1), drive=True, cells=100)
+        ops = _ops_from_frames(frames)
+        check("смесь: есть и DATA, и ZDATA",
+              any(o[0] == gate.OP_DATA for o in ops) and any(o[0] == gate.OP_ZDATA for o in ops),
+              f"data={sum(o[0] == gate.OP_DATA for o in ops)} z={sum(o[0] == gate.OP_ZDATA for o in ops)}")
+    finally:
+        gate._zlib_body = real
+
     print("=== GATE_ZLIB=0 отключает ===")
     old = gate.GATE_ZLIB
     try:
