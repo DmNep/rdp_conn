@@ -1400,13 +1400,19 @@ def _bulk_round(transport, pipes: dict[int, Pipe], seq: app.SeqCounter, dial: bo
     return False
 
 
+# Сколько байт за один recv() забирает _pull(). pump() зовут раз в 10–50 мс,
+# при 8 КиБ на вызов за запись уходило не больше ~96 КиБ (12 вызовов),
+# независимо от окна. 64 КиБ: текст 4 МиБ 37 → 28 с, хеш A → B 52 → 33 с.
+_PULL_MAX = max(1, int(os.environ.get("RDPCONN_GATE_PULL_KIB", 64))) * 1024
+
+
 def _pull(pipe: Pipe) -> None:
     if pipe.sock is None or pipe.local_eof or pipe.failed:
         return
     if len(pipe.to_peer) >= _WINDOW:
         return
     try:
-        chunk = pipe.sock.recv(8192)
+        chunk = pipe.sock.recv(min(_PULL_MAX, _WINDOW + 8192 - len(pipe.to_peer)))
     except BlockingIOError:
         return
     except OSError:
@@ -1770,6 +1776,7 @@ def _emit(transport, pipes: dict[int, Pipe], seq: app.SeqCounter, poll: bool,
     yield_turn = bool(bias is not None and bias.should_yield(pipes))
     cells = ceiling.cells if ceiling is not None else GATE_CELLS_MIN
     status = _dial_status(pipes, seq)
+    pending = _pending_bytes(pipes)
     out = build_frames(pipes, seq, drive=False, reserve=len(status), yield_turn=yield_turn,
                        cells=cells)
     if not yield_turn:
@@ -1787,6 +1794,9 @@ def _emit(transport, pipes: dict[int, Pipe], seq: app.SeqCounter, poll: bool,
         bias.note_sent(out, yield_turn and any(_is_yield(raw) for raw in out))
     _remember_gate(transport, out, pipes)
     fail = send_snapshot(transport, out, limit=cells)
+    app.trace("gate-send", side="dial", cells=len(out),
+              bytes=sum(len(raw) for raw in out), fail=fail is not None,
+              pending=pending, left=_pending_bytes(pipes))
     if ceiling is not None and not yield_turn and _backlog(pipes) > 0:
         ceiling.arm(pipes, transport)
     if transport.yielding:
@@ -2130,6 +2140,7 @@ def listen_loop(transport, proxy_host: str, proxy_port: int, stop, wait: float,
             yield_turn = bias.should_yield(pipes)
             if not yield_turn:
                 _hold_small(pipes, dial=False, cells=ceiling.cells)
+            pending = _pending_bytes(pipes)
             frames = build_frames(pipes, seq, drive=waiting, yield_turn=yield_turn,
                                   cells=ceiling.cells)
             if not frames:
@@ -2147,7 +2158,8 @@ def listen_loop(transport, proxy_host: str, proxy_port: int, stop, wait: float,
             sent_at = time.monotonic()
             fail = send_snapshot(transport, frames, limit=ceiling.cells)
             app.trace("gate-send", side="listen", cells=len(frames),
-                      bytes=sum(len(raw) for raw in frames), fail=fail is not None)
+                      bytes=sum(len(raw) for raw in frames), fail=fail is not None,
+                      pending=pending, left=_pending_bytes(pipes))
             if not yield_turn and _backlog(pipes) > 0:
                 ceiling.arm(pipes, transport)
             if transport.yielding:
