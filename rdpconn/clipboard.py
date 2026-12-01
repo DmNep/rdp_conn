@@ -58,6 +58,7 @@ import random
 import secrets
 import threading
 import time
+from collections import OrderedDict
 
 from . import config, dense, statcell
 
@@ -105,6 +106,14 @@ def cell_chars(raw: bytes) -> int:
 # Число живёт в config: это потолок протокола, и он должен вмещать
 # весь ответ --exec, а не только ACK и пару NOTE.
 HISTORY_SLOTS = config.HISTORY_SLOTS
+
+# Сколько принятых чужих ячеек помнить на одну сторону. Должно с запасом
+# покрывать всё, что собеседник может держать в слоте за раз (снимок шлюза до
+# GATE_RECV_CELLS = 1000 ячеек плюс история), иначе ещё лежащая в слоте ячейка
+# была бы принята второй раз. Без предела список рос на всю сессию, и проверка
+# «уже видели» шла перебором: на 4 МБ шлюза около 30 тыс. пар, 0.5 с на снимок
+# из 500 ячеек, и так дважды за запись (трассы 01.12.2026, B -> A 186 с).
+SEEN_MAX = 8192
 
 # По умолчанию: Ctrl+Alt+F9. Дальше от стандартных связок Word/Excel/терминалов.
 DEFAULT_HOTKEY = "ctrl+alt+f9"
@@ -815,8 +824,8 @@ class ClipboardTransport:
         # Шаг обмена (CMD → ACK → NOTE) это несколько записей подряд,
         # и при единственной ячейке следующая стёрла бы предыдущую.
         self._my_history = []
-        # Принятые чужие ячейки: {id: [(seq, b64), ...]} последних
-        # HISTORY_SLOTS. Нужны, чтобы не принять одну и ту же ячейку дважды:
+        # Принятые чужие ячейки: {id: OrderedDict((seq, b64) -> None)}, последние
+        # SEEN_MAX. Нужны, чтобы не принять одну и ту же ячейку дважды:
         # текст слота перечитывается при любом изменении номера буфера, а в
         # тексте за раз может стоять несколько чужих кадров.
         self._seen_frames = {}
@@ -1471,7 +1480,12 @@ class ClipboardTransport:
             # подтянется на текущий номер буфера, и кадр, пришедший во время
             # нашей отправки, не был бы замечен никогда. Для двустороннего
             # обмена это потеря команды.
-            self._pending.extend(self._accept(text_in))
+            accepted = self._accept(text_in)
+            self._pending.extend(accepted)
+            from . import app as _app
+            _app.trace("gate-clip-publish-read", peer=self.peer_id, attempt=_attempt, seq=mark,
+                       length=len(text_in) if text_in else 0, accepted=len(accepted),
+                       head=(text_in or "")[:40])
             foreign = self._parse(text_in)
             # На редиректе уже принятая чужая ячейка в следующей записи
             # превращает снимок в эхо, и новый кадр до собеседника не доезжает.
@@ -1488,6 +1502,8 @@ class ClipboardTransport:
             # накладывался на уже стёртый им же кадр. Перечитывание дешёвое
             # (GetClipboardSequenceNumber), а окно сжимается до одного вызова.
             if self._store.seq() != mark:
+                _app.trace("gate-clip-publish-race", peer=self.peer_id, attempt=_attempt,
+                           seq=self._store.seq(), mark=mark)
                 continue
             if self._write_held() or self._refuse_human(text_in):
                 self._meter_out = 0
@@ -1614,7 +1630,7 @@ class ClipboardTransport:
         for who, chain in self._parse(text or "").items():
             if who == self.peer_id:
                 continue
-            seen = self._seen_frames.get(who, [])
+            seen = self._seen_frames.get(who, {})
             fresh = [pair for pair in chain if pair not in seen]
             if fresh:
                 kept[who] = fresh
@@ -1687,7 +1703,7 @@ class ClipboardTransport:
         for who, chain in sorted(self._parse(text).items()):
             if who == self.peer_id:
                 continue
-            seen = self._seen_frames.setdefault(who, [])
+            seen = self._seen_frames.get(who, {})
             for num, b64 in sorted(chain):
                 if (num, b64) in seen:
                     continue
@@ -1695,7 +1711,7 @@ class ClipboardTransport:
                     data = cell_decode(b64)
                 except (binascii.Error, ValueError):
                     continue
-                self._seen_frames.setdefault(who, []).append((num, b64))
+                self._note_seen(who, (num, b64))
                 if statcell.is_frame(data):
                     info = statcell.unpack(data)
                     if info is not None:
@@ -1734,11 +1750,17 @@ class ClipboardTransport:
         for who, chain in self._parse(text).items():
             if who == self.peer_id:
                 continue
-            seen = self._seen_frames.setdefault(who, [])
-            for num, b64 in chain:
-                pair = (num, b64)
-                if pair not in seen:
-                    seen.append(pair)
+            for pair in chain:
+                self._note_seen(who, pair)
+
+    def _note_seen(self, who, pair) -> None:
+        seen = self._seen_frames.get(who)
+        if seen is None:
+            seen = self._seen_frames[who] = OrderedDict()
+        seen[pair] = None
+        seen.move_to_end(pair)
+        while len(seen) > SEEN_MAX:
+            seen.popitem(last=False)
 
     def _cell_visible(self, head) -> bool:
         """Видна ли в слоте только что записанная своя ячейка."""

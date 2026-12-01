@@ -574,6 +574,36 @@ except ValueError:
     check("snimok krupnee predela ne pishhetsya", True)
 big.close()
 
+print("=== 14. pamyat' prinyatyh yacheek ogranichena i bystraya ===")
+cb.MemoryClipboard.reset()
+rx = cb.ClipboardTransport(cb.MemoryClipboard(), peer_id="A")
+
+
+def slot(first, n):
+    return cb.PREFIX + "".join(
+        cb.SEPARATOR + "B" + cb.FIELD + str(num) + cb.FIELD + cb.cell_encode(b"d%07d" % num)
+        for num in range(first, first + n)
+    )
+
+
+check("pervyj snimok prinyat", len(rx._accept(slot(1, 500))) == 500)
+check("tot zhe snimok povtorom ne prinimaetsya", rx._accept(slot(1, 500)) == [])
+start = 501
+while start < cb.SEEN_MAX * 4:
+    rx._accept(slot(start, 500))
+    start += 500
+check("pamyat' ne bol'she SEEN_MAX", len(rx._seen_frames["B"]) == cb.SEEN_MAX,
+      str(len(rx._seen_frames["B"])))
+last = slot(start, 500)
+started = time.perf_counter()
+got = rx._accept(last)
+spent = time.perf_counter() - started
+check("svezhij snimok iz 500 yacheek razbiraetsya bystro", len(got) == 500 and spent < 0.1,
+      f"{spent:.3f} s")
+check("svezhij snimok povtorom ne prinimaetsya", rx._accept(last) == [])
+check("ne prinyatye yachejki v slote", rx._unseen_foreign(last) == {})
+rx.close()
+
 print()
 print("RESULT:", "FAIL\n  - " + "\n  - ".join(fails) if fails else "ALL GREEN")
 sys.exit(1 if fails else 0)

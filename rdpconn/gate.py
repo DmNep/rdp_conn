@@ -1750,6 +1750,7 @@ def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) ->
             repeat = (_file_ack_repeat_due(transport) and not transport.paused
                       and not getattr(transport, "yielding", False))
             if repeat or (_fresh_tail(pipes) and not transport.paused):
+                app.trace("gate-dial-emit", reason="repeat" if repeat else "tail")
                 gather(pipes, 0.05, ceiling.cells)
                 _emit(transport, pipes, seq, poll=repeat, bias=bias, ceiling=ceiling)
                 if repeat:
@@ -1770,6 +1771,8 @@ def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) ->
             _finish_connect(pipes)
         gather(pipes, 0.3, ceiling.cells)
         _finish_connect(pipes)
+        app.trace("gate-dial-emit", reason="reply", cells=len(frames),
+                  bytes=sum(len(frame.payload) for frame in frames))
         _emit(transport, pipes, seq, poll=True, bias=bias, ceiling=ceiling)
 
 
