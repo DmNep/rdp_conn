@@ -39,8 +39,15 @@ import time
 from pathlib import Path
 
 
-def body_for(count: int) -> bytes:
-    """Несжимаемый поток: иначе редирект сожмёт повтор одного байта и цифра врёт."""
+def body_for(count: int, fill: str = "hash") -> bytes:
+    """По умолчанию несжимаемый поток: иначе редирект/наш zlib сжимают повтор
+    и цифра канала врёт. fill=text — для замера OP_ZDATA на живом стенде."""
+    if fill == "text":
+        # Повторяемый JSON-подобный текст: zlib шлюза должен выбрать OP_ZDATA.
+        unit = (
+            b'{"role":"user","content":"measure gate zlib compression ratio on RDP. "}\n'
+        )
+        return (unit * ((count // len(unit)) + 1))[:count]
     raw = bytearray()
     index = 0
     while len(raw) < count:
@@ -60,7 +67,8 @@ def _read_exact(sock: socket.socket, count: int) -> bytes | None:
 
 
 def serve(port: int, chunk: int, echo: bool = True, direction: str = "b2a",
-         count: int = 0, report: Path | None = None, peak_window: float = 1.0) -> None:
+         count: int = 0, report: Path | None = None, peak_window: float = 1.0,
+         fill: str = "hash") -> None:
     """Эхо потоком: кусок пришёл — кусок сразу ушёл назад, без накопления.
 
     Батчевое эхо (принять всё, потом отправить всё) не даёт гостю увидеть
@@ -103,7 +111,7 @@ def serve(port: int, chunk: int, echo: bool = True, direction: str = "b2a",
             # из своего --bytes, а host — отправитель, не ждёт от guest ничего.
             samples: list[tuple[float, int]] = []
             try:
-                _send_timed(conn, body_for(count), chunk, samples)
+                _send_timed(conn, body_for(count, fill), chunk, samples)
             except OSError as exc:
                 print(f"обрыв при отправке: {exc}", flush=True)
                 return
@@ -117,6 +125,7 @@ def serve(port: int, chunk: int, echo: bool = True, direction: str = "b2a",
         count = int.from_bytes(got, "big")
         received = 0
         samples: list[tuple[float, int]] = []
+        digest = hashlib.sha256()
         try:
             while received < count:
                 piece = conn.recv(min(chunk, count - received))
@@ -125,6 +134,7 @@ def serve(port: int, chunk: int, echo: bool = True, direction: str = "b2a",
                     return
                 if echo:
                     conn.sendall(piece)
+                digest.update(piece)
                 samples.append((time.perf_counter(), len(piece)))
                 received += len(piece)
         except OSError as exc:
@@ -137,11 +147,16 @@ def serve(port: int, chunk: int, echo: bool = True, direction: str = "b2a",
         total_s = samples[-1][0] - accepted if samples else 0.0
         avg_rate = count / total_s if total_s > 0 else 0.0
         peak = _peak_rate(samples, peak_window)
+        # Содержимое, а не только счётчик: дельта-снимок и сжатие могут
+        # потерять или переставить байты так, что длина всё равно сойдётся.
+        expected = hashlib.sha256(body_for(count, fill)).hexdigest()
+        intact = digest.hexdigest() == expected
         lines = [
             f"байт {count}",
             f"время до первого байта {first_byte:.2f} с",
             f"приём {total_s:.2f} с  среднее {avg_rate:.0f} Б/с",
             f"пик приёма (окно {peak_window:g} с) {peak:.0f} Б/с",
+            f"целостность sha256 {'ДА' if intact else 'НЕТ'} {digest.hexdigest()[:16]}",
         ]
         text = "\n".join(lines) + "\n"
         print(text, flush=True)
@@ -202,7 +217,7 @@ def _peak_rate(samples: list[tuple[float, int]], window: float) -> float:
 
 def client(proxy: str, port: int, count: int, report: Path,
           chunk: int, peak_window: float, echo: bool = True,
-          direction: str = "b2a") -> int:
+          direction: str = "b2a", fill: str = "hash") -> int:
     """echo=False: только отправка, без ожидания ответа.
 
     Цифры этой стороны (отправка/пик отправки) при echo=False не доказывают
@@ -257,19 +272,22 @@ def client(proxy: str, port: int, count: int, report: Path,
         total_s = samples[-1][0] - opened if samples else 0.0
         avg_rate = len(got) / total_s if total_s > 0 else 0.0
         peak = _peak_rate(samples, peak_window)
+        intact = bytes(got) == body_for(count, fill)
         lines = [
             f"байт {len(got)} из {count}",
             f"время до первого байта {first_byte:.2f} с",
             f"приём {total_s:.2f} с  среднее {avg_rate:.0f} Б/с",
             f"пик приёма (окно {peak_window:g} с) {peak:.0f} Б/с",
+            f"целостность sha256 {'ДА' if intact else 'НЕТ'} "
+            f"{hashlib.sha256(bytes(got)).hexdigest()[:16]}",
         ]
         text = "\n".join(lines) + "\n"
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(text, encoding="utf-8")
         print(text, flush=True)
-        return 0 if len(got) == count else 1
+        return 0 if len(got) == count and intact else 1
 
-    body = body_for(count)
+    body = body_for(count, fill)
     up_samples: list[tuple[float, int]] = []
 
     if not echo:
@@ -367,18 +385,23 @@ def main() -> int:
                         help="b2a (по умолчанию) — guest шлёт host; a2b — host шлёт "
                              "guest. Честная цифра всегда у приёмника, не у "
                              "отправителя (см. docstring)")
+    parser.add_argument("--fill", choices=("hash", "text"), default="hash",
+                        help="hash — несжимаемый (цифра канала); text — для замера "
+                             "OP_ZDATA шлюза")
     args = parser.parse_args()
     echo = not args.no_echo
     if args.mode == "host":
         report = Path(args.report) if args.report else None
         serve(args.port, args.chunk, echo=echo, direction=args.direction,
-             count=args.bytes, report=report, peak_window=args.peak_window)
+             count=args.bytes, report=report, peak_window=args.peak_window,
+             fill=args.fill)
         return 0
     if not args.report:
         print("guest просит --report", flush=True)
         return 2
     return client(args.proxy, args.port, args.bytes, Path(args.report),
-                 args.chunk, args.peak_window, echo=echo, direction=args.direction)
+                 args.chunk, args.peak_window, echo=echo, direction=args.direction,
+                 fill=args.fill)
 
 
 if __name__ == "__main__":

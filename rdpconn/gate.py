@@ -22,6 +22,7 @@ import socket
 import sys
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -49,8 +50,28 @@ OP_YIELD = 10
 # дожидаясь полного таймаута другой стороны.
 OP_BULK_OFFER = 11
 OP_BULK_ABORT = 12
+# Как OP_DATA, но body — zlib. offset и ACK считают несжатые байты потока.
+# Один такой кадр увозит до _ZLIB_PLAIN_MAX полезных байт при сжатии в
+# DATA_MAX; на сыром бенче (sha256-блоки) не окупается и не выбирается.
+# Выключить: RDPCONN_GATE_ZLIB=0.
+OP_ZDATA = 13
 _HEAD = 9  # magic + op + id + offset
 DATA_MAX = config.MAX_PAYLOAD - _HEAD
+_OPS_WITH_OFFSET = (OP_DATA, OP_ACK, OP_ZDATA)
+_ZLIB_PLAIN_MAX = 4096
+_ZLIB_PLAIN_TRY = (4096, 2048, 1024, 512)
+_ZLIB_LEVEL = 1
+GATE_ZLIB = os.environ.get("RDPCONN_GATE_ZLIB", "1") not in ("", "0")
+# Дельта-снимок (02.12.2026). Раньше каждый снимок начинался с pipe.base
+# (последний ACK) и заново нёс всё неподтверждённое окно: ACK приходит
+# через ~1.3–1.8 с, за это время уходит ещё одно окно, и на 4 МиБ B → A
+# listen слал 9.7 МБ ради 4.2 МБ (в 2.3 раза больше, трасса m4h).
+# Теперь снимок несёт только байты после pipe.offered, а откат к base
+# делается по таймеру, если ACK не двигается _REWIND_S (запись затёрта
+# раньше чтения или ACK потерян). Приёмник не меняется: дыру он и так
+# пропускает и ждёт повтора. RDPCONN_GATE_DELTA=0 возвращает прежнее поведение.
+GATE_DELTA = os.environ.get("RDPCONN_GATE_DELTA", "1") not in ("", "0")
+_REWIND_S = float(os.environ.get("RDPCONN_GATE_REWIND_S", "3.0"))
 MAX_STREAMS = 2
 # Выше этого — крупный кусок выгоднее слать файлом (fileclip), не ячейками:
 # измерено на живом стенде 27.11.2026 (память project_koda_over_channel.md) —
@@ -129,10 +150,13 @@ _WARM_S = 180.0
 # минутами не стоит.
 _SILENCE_BACKOFF_MAX_S = 60.0
 # Мелкие куски TCP подождать и увезти одним снимком. Полный снимок не ждёт.
+# 01.12.2026: 0.05 вместо 0.15 first-byte почти не сдвинул (потолок 544),
+# разброс на мелких A→B вырос. Укороченный gather после ответа dial на
+# чистом B→A давал разовые ~51 с на 4 МиБ, но повторы уезжали в 80–100 с —
+# на фоне WRITE_GAP/~2 с круга короткий pause не рычаг; оставляем 0.15.
 _COALESCE_S = 0.15
 # Асимметрия A↔B (AGENTS.md 2, 28.11.2026; project_koda_over_channel.md):
-# A→B (dial, пик ~26 КБ/с) оказался почти вдвое быстрее B→A (listen, пик
-# ~13 КБ/с) на одном и том же разогретом канале. Причина — не объём данных
+# A→B (dial) быстрее B→A (listen) на разогретом канале. Причина — не объём
 # и не redirect, а структура цикла: dial_loop's "если нет ответа, но есть
 # свой непереданный хвост — собрать и отправить, не дожидаясь ответа" (см.
 # ветку `_fresh_tail(pipes) and not transport.paused` в dial_loop) не имела
@@ -140,9 +164,9 @@ _COALESCE_S = 0.15
 # ответа от A был через полную тишину (`silence_wait`, не меньше 8 с на
 # реальном буфере, см. main()) с нарастающим бэкоффом, а не короткая
 # проверка «появился свежий хвост». _wait_reply() ниже использует этот же
-# короткий порог, что и dial_loop's `pause=0.15`, чтобы B не ждал полного
-# круга туда-обратно для своей следующей порции, когда A всё равно не
-# торопится отвечать.
+# короткий порог, что и dial_loop's `pause` на fresh_tail, чтобы B не ждал
+# полного круга туда-обратно для своей следующей порции, когда A всё равно
+# не торопится отвечать.
 _EARLY_BACKLOG_WAIT_S = 0.15
 # Ячеек в одном снимке шлюза. 20 ячеек протокола команд сюда не входят:
 # у шлюза свой потолок, пока текст слота ниже размера, который редирект увозит.
@@ -180,7 +204,15 @@ GATE_TEXT_MAX = GATE_TEXT_MIN * GATE_CELLS_MAX // GATE_CELLS_MIN
 # поток), а не порог для bulk-режима — тот ниже, см. BULK_THRESHOLD выше по
 # файлу: оно обязано быть меньше этого числа, иначе кандидат на файловую
 # передачу никогда не наберётся.
-_WINDOW = (128 if config.DENSE else 64) * 1024
+# Окно 512 КиБ с zlib (01.12.2026) на живом стенде обрывало канал: dial не
+# получал ни одного кадра от listen, замер не шёл. Откат на прежнее окно.
+# 02.12.2026: с дельта-снимком (GATE_DELTA) в полёте может быть больше
+# одной записи, а ACK возвращается через ~1.3–1.8 с, то есть через две
+# записи по ≤134 КБ. Окно 128 КиБ упиралось в это (4 МиБ B → A: 70 с), окно
+# 256 КиБ даёт 38 с, sha256 сходится (трасса i256). Меняется переменной
+# RDPCONN_GATE_WINDOW_KIB без правки кода.
+_WINDOW = int(os.environ.get("RDPCONN_GATE_WINDOW_KIB",
+                             256 if config.DENSE else 64)) * 1024
 # Без этой проверки правка одной константы без другой тихо возвращает баг
 # 28.11.2026 (найден живым прогоном G6, память gate_bulk_window_threshold_
 # bug.md): to_peer не растёт выше _WINDOW, и кандидат в _bulk_round() на
@@ -219,6 +251,9 @@ class Pipe:
         self.told = False
         self.saw_peer = False
         self.offered = 0
+        # Когда ACK в последний раз сдвинул base или когда начался полёт
+        # (offered отошёл от base). Нужен дельта-снимку для отката по таймеру.
+        self.advance_at = time.monotonic()
         # Прошлый снимок кончился раньше байт этого потока: новые байты
         # туда тоже не влезут, пока ACK не сдвинет base.
         self.capped = False
@@ -273,7 +308,7 @@ class _BulkIn:
 
 def pack(op: int, sid: int, body: bytes = b"", offset: int = 0) -> bytes:
     payload = MAGIC + bytes((op,)) + sid.to_bytes(2, "big")
-    if op in (OP_DATA, OP_ACK):
+    if op in _OPS_WITH_OFFSET:
         payload += offset.to_bytes(4, "big") + body
     else:
         payload += body
@@ -287,7 +322,7 @@ def unpack(payload: bytes):
         return None
     op = payload[2]
     sid = int.from_bytes(payload[3:5], "big")
-    if op in (OP_DATA, OP_ACK):
+    if op in _OPS_WITH_OFFSET:
         if len(payload) < _HEAD:
             return None
         offset = int.from_bytes(payload[5:9], "big")
@@ -295,9 +330,19 @@ def unpack(payload: bytes):
     return op, sid, 0, payload[5:]
 
 
+def _zlib_body(plain: bytes) -> bytes | None:
+    """Сжать plain в один кадр, если выигрыш есть и влезает в DATA_MAX."""
+    if not GATE_ZLIB or len(plain) < 64:
+        return None
+    blob = zlib.compress(plain, _ZLIB_LEVEL)
+    if len(blob) < len(plain) and len(blob) <= DATA_MAX:
+        return blob
+    return None
+
+
 def _pack_bulk_offer(offset: int, length: int, digest_hex: str) -> bytes:
     """offset(4) + length(4) + sha256(32 сырых байт, не hex) — анонс, не
-    данные: OP_BULK_OFFER не входит в (OP_DATA, OP_ACK), поэтому pack()
+    данные: OP_BULK_OFFER не входит в _OPS_WITH_OFFSET, поэтому pack()
     кладёт это целиком в body, не трогая offset-поле кадра."""
     return offset.to_bytes(4, "big") + length.to_bytes(4, "big") + bytes.fromhex(digest_hex)
 
@@ -501,7 +546,7 @@ def _data_bytes(frames) -> int:
         if item is None:
             continue
         op, _sid, _offset, body = item
-        if op == OP_DATA and body:
+        if op in (OP_DATA, OP_ZDATA) and body:
             total += len(body)
     return total
 
@@ -783,12 +828,45 @@ def build_frames(pipes: dict[int, Pipe], seq: app.SeqCounter, drive: bool, reser
         for pipe in ordered:
             view = memoryview(pipe.to_peer)
             pos = 0
+            if GATE_DELTA:
+                pos = min(max(0, pipe.offered - pipe.base), len(view))
+                if pos > 0:
+                    now = time.monotonic()
+                    if now - pipe.advance_at >= _REWIND_S:
+                        # ACK стоит: запись не дошла или ACK потерян.
+                        # Откат к base, дальше идём как раньше.
+                        app.trace("gate-rewind", sid=pipe.sid, base=pipe.base,
+                                  offered=pipe.offered, stalled=round(now - pipe.advance_at, 2))
+                        pos = 0
+                        pipe.advance_at = now
+                elif pipe.offered <= pipe.base and len(view) > 0:
+                    # Полёт начинается с нуля: срок отката отсчитываем отсюда.
+                    pipe.advance_at = time.monotonic()
             if room > 0:
                 while pos < len(view) and room > 0:
-                    chunk = bytes(view[pos:pos + DATA_MAX])
-                    if not add(_frame(seq, OP_DATA, pipe.sid, chunk, pipe.base + pos)):
+                    left = len(view) - pos
+                    raw = None
+                    advance = 0
+                    if GATE_ZLIB and left >= 64:
+                        for plain_n in _ZLIB_PLAIN_TRY:
+                            if plain_n > left:
+                                continue
+                            plain = bytes(view[pos:pos + plain_n])
+                            blob = _zlib_body(plain)
+                            if blob is None:
+                                continue
+                            raw = _frame(seq, OP_ZDATA, pipe.sid, blob,
+                                         pipe.base + pos)
+                            advance = plain_n
+                            break
+                    if raw is None:
+                        chunk = bytes(view[pos:pos + DATA_MAX])
+                        raw = _frame(seq, OP_DATA, pipe.sid, chunk,
+                                     pipe.base + pos)
+                        advance = len(chunk)
+                    if not add(raw):
                         break
-                    pos += len(chunk)
+                    pos += advance
                 pipe.offered = pipe.base + pos
             if room <= 0:
                 break
@@ -960,9 +1038,19 @@ def apply_frames(pipes: dict[int, Pipe], frames, dial: bool, transport=None) -> 
                 del pipe.to_peer[:drop]
                 pipe.base = offset
                 pipe.touch = time.monotonic()
-        elif op == OP_DATA:
+                pipe.advance_at = pipe.touch
+        elif op in (OP_DATA, OP_ZDATA):
             pipe.saw_peer = True
             pipe.touch = time.monotonic()
+            if op == OP_ZDATA:
+                if not body:
+                    continue
+                try:
+                    body = zlib.decompress(body)
+                except zlib.error:
+                    app.trace("gate-zlib-bad", sid=pipe.sid, offset=offset,
+                              n=len(body))
+                    continue
             if offset == pipe.local_got and body:
                 pipe.to_sock.extend(body)
                 pipe.local_got += len(body)
@@ -1488,7 +1576,11 @@ def _pending_bytes(pipes: dict[int, Pipe]) -> int:
 
 
 def _snapshot_full(pipes: dict[int, Pipe], cells: int = GATE_CELLS_MIN) -> bool:
-    return _pending_bytes(pipes) >= (cells - 2) * DATA_MAX
+    # С zlib полный снимок кормится plain до _ZLIB_PLAIN_MAX на ячейку, но
+    # не выше окна — иначе порог недостижим и только путает gather/_hold_small.
+    unit = _ZLIB_PLAIN_MAX if GATE_ZLIB else DATA_MAX
+    need = min(_WINDOW, max(unit, (cells - 2) * unit))
+    return _pending_bytes(pipes) >= need
 
 
 def _hold_small(pipes: dict[int, Pipe], dial: bool, cells: int = GATE_CELLS_MIN) -> None:
@@ -1502,7 +1594,7 @@ def _hold_small(pipes: dict[int, Pipe], dial: bool, cells: int = GATE_CELLS_MIN)
 
 
 def gather(pipes: dict[int, Pipe], pause: float, cells: int = GATE_CELLS_MIN) -> None:
-    """Забрать байты сокета. Первый кусок подождать ещё 150 мс, полный снимок — нет."""
+    """Забрать байты сокета. Первый кусок подождать ещё _COALESCE_S, полный снимок — нет."""
     end = time.monotonic() + pause
     first = None
     while time.monotonic() < end:
@@ -1758,7 +1850,7 @@ def dial_loop(transport, stop, wait: float, face: monitor.Face | None = None) ->
                 ceiling.note_peer()
                 ceiling.observe(pipes)
             continue
-        pause = 0.15 if _fresh_tail(pipes) else (0.3 if stop.is_set() else wait)
+        pause = _EARLY_BACKLOG_WAIT_S if _fresh_tail(pipes) else (0.3 if stop.is_set() else wait)
         if ceiling.armed:
             # Потеря считается по времени после повтора, observe() нужен вовремя.
             pause = min(pause, 0.5)

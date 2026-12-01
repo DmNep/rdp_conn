@@ -289,25 +289,27 @@ def main() -> int:
         transport.close()
 
     print("=== 6. polnyi snimok bez ACK ne povtoryaetsya ===")
+    # Шум, не 'y'*N: иначе OP_ZDATA ужимает всё в несколько кадров и
+    # capped/хвост не воспроизводятся (см. tools/test_gate_zlib.py).
     cells = gate.GATE_CELLS_MIN
     seq = gate.app.SeqCounter(1)
     pipe = gate.Pipe(1)
-    pipe.to_peer.extend(b"y" * (gate.DATA_MAX * (cells + 10)))
+    pipe.to_peer.extend(os.urandom(gate.DATA_MAX * (cells + 10)))
     pipes = {1: pipe}
     frames = gate.build_frames(pipes, seq, drive=False, cells=cells)
     check("snimok upersya v potolok", pipe.capped and gate._has_tail(pipes),
           f"frames={len(frames)} offered={pipe.offered}")
     check("khvost ne svezhii", not gate._fresh_tail(pipes))
-    pipe.to_peer.extend(b"z" * 100)
+    pipe.to_peer.extend(os.urandom(100))
     check("novye bajty tozhe zhdut ACK", not gate._fresh_tail(pipes))
     ack = gate.pack(gate.OP_ACK, 1, offset=pipe.offered)
     gate.apply_frames(pipes, [gate.framing.Frame(gate.config.NOTE, 0, ack)], dial=True)
     gate.build_frames(pipes, seq, drive=False, cells=cells)
     check("posle ACK ostatok vlez", not pipe.capped and not gate._has_tail(pipes),
           f"left={len(pipe.to_peer)} offered={pipe.offered} base={pipe.base}")
-    pipe.to_peer.extend(b"w" * 100)
+    pipe.to_peer.extend(os.urandom(100))
     check("khvost posle nepolnogo snimka svezhii", gate._fresh_tail(pipes))
-    pipe.to_peer.extend(b"y" * (gate.DATA_MAX * (cells + 10)))
+    pipe.to_peer.extend(os.urandom(gate.DATA_MAX * (cells + 10)))
     gate.build_frames(pipes, seq, drive=False, yield_turn=True, cells=cells)
     check("ustupka khoda ne derzhit khvost", not pipe.capped and gate._fresh_tail(pipes))
 
@@ -321,7 +323,7 @@ def main() -> int:
         pipe = gate.Pipe(1)
         pipe.mode = "http"
         pipe.opened = True
-        pipe.to_peer.extend(b"x" * (gate.DATA_MAX * (cells + 10)))
+        pipe.to_peer.extend(os.urandom(gate.DATA_MAX * (cells + 10)))
         gate.build_frames({1: pipe}, seq, drive=False, cells=cells)
         started = time.monotonic()
         _nxt, frames, fresh = gate._wait_reply(transport, srv, {1: pipe}, 1, 0.6)
