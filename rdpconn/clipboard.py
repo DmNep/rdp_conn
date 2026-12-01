@@ -75,6 +75,15 @@ SEPARATOR = "|"
 FIELD = ":"
 
 
+def _env_seconds(name: str, default: float) -> float:
+    """Секунды из переменной окружения; мусор и отрицательные значения — дефолт."""
+    try:
+        value = float(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
 def cell_encode(raw: bytes) -> str:
     """Третье поле ячейки. base64, а при RDPCONN_DENSE=1 — плотный алфавит."""
     if config.DENSE:
@@ -886,8 +895,10 @@ class ClipboardTransport:
         # только что скопированный текст. tx/rx это не включает — иначе
         # чужая копия навсегда лишила бы приёмник возможности подтвердить кадр.
         self.yield_human = False
-        self.human_quiet_s = 2.0
-        self.human_cap_s = 15.0
+        # RDPCONN_HUMAN_QUIET_S / RDPCONN_HUMAN_CAP_S: сколько ждать после
+        # вставки человека и предельная пауза на одну чужую копию (секунды).
+        self.human_quiet_s = _env_seconds("RDPCONN_HUMAN_QUIET_S", 2.0)
+        self.human_cap_s = _env_seconds("RDPCONN_HUMAN_CAP_S", 15.0)
         self.yielding = False
         self._human_text = None
         self._human_until = 0.0
