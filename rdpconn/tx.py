@@ -39,6 +39,7 @@ from .clipboard import SNAPSHOT_MAX
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="rdpconn.tx",
+        allow_abbrev=False,
         description="Отправить команду по каналу, дождаться подтверждения и ответа.",
     )
     app.add_channel_args(p)

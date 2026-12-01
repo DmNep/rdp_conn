@@ -20,6 +20,7 @@ _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="rdpconn host|guest",
+        allow_abbrev=False,
         description="Один конец канала. Запуск — либо модель, либо интернет, не оба.",
     )
     p.add_argument("--feed", choices=("model", "net"), required=True,

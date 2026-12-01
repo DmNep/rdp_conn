@@ -2268,6 +2268,7 @@ def _start_monitor(args):
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="rdpconn.gate",
+        allow_abbrev=False,
         description="Локальный прокси по каналу буфера: listen на машине без сети, dial на машине с интернетом.",
     )
     p.add_argument("mode", choices=("listen", "dial"))

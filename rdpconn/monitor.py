@@ -970,6 +970,7 @@ def main(argv=None) -> int:
 
     parser = argparse.ArgumentParser(
         prog="rdpconn.monitor",
+        allow_abbrev=False,
         description="Страница наблюдения за слотом. В буфер не пишет.",
     )
     parser.add_argument("--bind", default="127.0.0.1:8078",

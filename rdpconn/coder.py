@@ -638,6 +638,7 @@ def guest_loop(link: Link, once_path: str | None, *, file_lock=None) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="rdpconn.coder",
+        allow_abbrev=False,
         description="Текст локальной модели через буфер. host — рядом с моделью, guest — в сессии.",
     )
     p.add_argument("mode", choices=("host", "guest"))

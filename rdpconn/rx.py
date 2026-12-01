@@ -38,6 +38,7 @@ from . import app, config, framing, segment, tune
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="rdpconn.rx",
+        allow_abbrev=False,
         description="Слушать канал, печатать принятые кадры и отвечать на них.",
     )
     app.add_channel_args(p)

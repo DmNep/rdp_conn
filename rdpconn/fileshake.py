@@ -652,11 +652,13 @@ class DropWatcher:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="rdpconn.fileshake",
+        allow_abbrev=False,
         description="Файл(ы) через буфер с подтверждением по текстовому каналу (F1).",
     )
     sub = p.add_subparsers(dest="mode", required=True)
 
-    p_send = sub.add_parser("send", help="предложить и передать файл(ы) с подтверждением")
+    p_send = sub.add_parser("send", help="предложить и передать файл(ы) с подтверждением",
+                            allow_abbrev=False)
     p_send.add_argument("paths", nargs="+")
     p_send.add_argument("--chunk", type=int, default=524288)
     p_send.add_argument("--ready-timeout", type=float, default=20.0)
@@ -664,7 +666,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="сколько ждать FILE_DONE; пусто — оценка по размеру с запасом")
     app.add_channel_args(p_send)
 
-    p_recv = sub.add_parser("recv", help="ждать предложение и принять файл(ы) с подтверждением")
+    p_recv = sub.add_parser("recv", help="ждать предложение и принять файл(ы) с подтверждением",
+                            allow_abbrev=False)
     p_recv.add_argument("out_dir")
     p_recv.add_argument("--offer-timeout", type=float, default=None,
                         help="сколько ждать FILE_OFFER; пусто — ждать, пока не придёт")
