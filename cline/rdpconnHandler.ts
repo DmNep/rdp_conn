@@ -75,7 +75,7 @@ export function createRdpconnHandler() {
 	function guest(): ChildProcessWithoutNullStreams {
 		if (child && !child.killed && child.exitCode === null) return child
 		queue.length = 0
-		const proc = spawn(PYTHON, ["-m", "rdpconn", "guest", "--feed", "model", "--peer-id", "B", "--wait", "45"], {
+		const proc = spawn(PYTHON, ["-m", "rdpconn", "guest", "--feed", "model", "--peer-id", "B", "--wait", "600"], {
 			cwd: ROOT,
 			env: { ...process.env, PYTHONPATH: ROOT, PYTHONIOENCODING: "utf-8" },
 			stdio: ["pipe", "pipe", "pipe"],
@@ -143,10 +143,10 @@ export function createRdpconnHandler() {
 
 		getModel() {
 			return {
-				id: "qwen2.5-coder-7b-instruct-q4_k_m",
+				id: "qwen3.8-flash-next-unsloth-ud-iq4_xs",
 				info: {
 					maxTokens: 2048,
-					contextWindow: 8192,
+					contextWindow: 32768,
 					supportsImages: false,
 					supportsPromptCache: false,
 					inputPrice: 0,

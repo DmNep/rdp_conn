@@ -74,6 +74,9 @@ _NONCE_LEN = 4
 _HEAD = 8 + _NONCE_LEN
 CHUNK = config.MAX_PAYLOAD - _HEAD
 CELLS = GATE_CELLS_MIN
+# Интервал пинга хоста, пока модель считает ответ. Гость сбрасывает своё
+# окно ожидания на любой кадр, так что пинги не дают ему сдаться раньше времени.
+BEAT_S = 10.0
 
 
 class CoderError(RuntimeError):
@@ -508,7 +511,7 @@ def serve(link: Link, complete, once: bool = False) -> None:
                             link.transport.send(framing.build_frame(config.PING, 0, b""))
                         except Exception:
                             return
-                    if stop_beat.wait(10):
+                    if stop_beat.wait(BEAT_S):
                         return
 
             beater = threading.Thread(target=beat_locked, name="rdpconn-beat", daemon=True)
@@ -516,7 +519,11 @@ def serve(link: Link, complete, once: bool = False) -> None:
 
             def flush(final: bool) -> None:
                 nonlocal pending
-                stop_beat.set()
+                # Пинг не останавливаем на промежуточном куске: модель ещё думает,
+                # и без пингов гость через reply_wait сдаётся. Останавливаем
+                # только на финальном; finally ниже гасит поток в любом случае.
+                if final:
+                    stop_beat.set()
                 with send_lock:
                     link.transport._nudge_at = None
                     link.transport._nudge_mine = None
