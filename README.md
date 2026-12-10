@@ -118,12 +118,17 @@ python -m rdpconn monitor                    смотреть слот с это
 рядом с моделью говорит с OpenAI-совместимым сервером. На госте два входа:
 
 - **`--listen`** (по умолчанию `127.0.0.1:8081`) — OpenAI HTTP
-  (`/v1/models`, `/v1/chat/completions`). Cline, OpenCode, Qwen Code, Volya
-  указывают `base_url=http://127.0.0.1:8081/v1`, патч IDE не нужен.
+  (`/health`, `/v1/models`, `/v1/chat/completions` stream и non-stream).
+  Cline, OpenCode, Qwen Code, Volya указывают
+  `base_url=http://127.0.0.1:8081/v1`, патч IDE не нужен. Через канал
+  уходят `tools` / `tool_calls` и поля вроде `reasoning_effort`,
+  `max_tokens`, `stream_options`, `temperature` — иначе локальная модель
+  на госте отвечает без размышлений и без вызова инструментов.
 - **без `--listen`** — построчный JSON на stdin/stdout для старого патча
   Cline, [cline/rdpconnHandler.ts](cline/rdpconnHandler.ts).
 
-Одновременно с `gate` не запускать: слот один.
+Одновременно с `gate` не запускать: слот один. Один inflight-запрос на
+`--listen`: второй параллельный → HTTP 429.
 
 `host`/`guest --feed model|net` — тот же `coder`/`gate` одним входом, плюс у
 `host` веб-страница статуса (по умолчанию `127.0.0.1:8078`, `--monitor ""`
@@ -271,6 +276,7 @@ A: python tools/bench_speed.py --bulk --bulk-wait 60
 | Файл | Содержание |
 |---|---|
 | [docs/protocol.md](docs/protocol.md) | кадр, типы, цикл обмена, ошибки, константы |
+| [docs/technical.md](docs/technical.md) | как устроен код: режимы, флаги, шлюз, кодер, `--listen`, трассировка |
 | [docs/testing.md](docs/testing.md) | приёмка на двух машинах: стенд, сценарии S1–S13, замеры, отчёт |
 | `AGENTS.md` | контекст проекта: решения владельца, стенд, закрытые регрессии, чего не делать |
 | `INSTALL.txt` в архиве | перенос на машину без интернета (собирается `tools/make_portable.py`) |
