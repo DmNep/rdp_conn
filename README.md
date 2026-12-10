@@ -100,9 +100,9 @@ python -m rdpconn tx --peer-id A --repl
 python -m rdpconn gate listen --peer-id B    прокси там, где нет интернета
 python -m rdpconn gate dial --peer-id A      выход в интернет на этой машине
 python -m rdpconn coder host --peer-id A     текст локальной модели на этой машине
-python -m rdpconn coder guest --peer-id B    тот же текст для Cline в сессии
+python -m rdpconn coder guest --peer-id B    stdin JSON (патч Cline) в сессии
 python -m rdpconn host --feed model          то же, что coder host, плюс страница статистики
-python -m rdpconn guest --feed model         то же, что coder guest, одна роль на запуск
+python -m rdpconn guest --feed model --listen  OpenAI HTTP в сессии (Cline/OpenCode/…)
 python -m rdpconn host --feed net            то же, что gate dial
 python -m rdpconn guest --feed net           то же, что gate listen, прокси только на 127.0.0.1
 python -m rdpconn monitor                    смотреть слот с этой машины, не записывая его
@@ -114,10 +114,16 @@ python -m rdpconn monitor                    смотреть слот с это
 открывает обычный TCP и возвращает ответ. Описано в
 [docs/protocol.md](docs/protocol.md), разделы 10 и 13.
 
-`coder` — текст локальной модели через тот же буфер, без HTTP и без порта:
-`host` рядом с моделью говорит с OpenAI-совместимым сервером, `guest` в
-сессии отдаёт тот же текст построчным JSON на stdin/stdout — на этом держится
-провайдер Cline, [cline/rdpconnHandler.ts](cline/rdpconnHandler.ts).
+`coder` / `guest --feed model` — текст локальной модели через буфер. `host`
+рядом с моделью говорит с OpenAI-совместимым сервером. На госте два входа:
+
+- **`--listen`** (по умолчанию `127.0.0.1:8081`) — OpenAI HTTP
+  (`/v1/models`, `/v1/chat/completions`). Cline, OpenCode, Qwen Code, Volya
+  указывают `base_url=http://127.0.0.1:8081/v1`, патч IDE не нужен.
+- **без `--listen`** — построчный JSON на stdin/stdout для старого патча
+  Cline, [cline/rdpconnHandler.ts](cline/rdpconnHandler.ts).
+
+Одновременно с `gate` не запускать: слот один.
 
 `host`/`guest --feed model|net` — тот же `coder`/`gate` одним входом, плюс у
 `host` веб-страница статуса (по умолчанию `127.0.0.1:8078`, `--monitor ""`
@@ -131,8 +137,9 @@ python -m rdpconn monitor                    смотреть слот с это
 |---|---|---|
 | `--feed model\|net` | `host`/`guest` | режим: текст модели или интернет (обязателен) |
 | `--upstream URL` | `host`, модель | OpenAI-совместимый адрес модели на этой машине (по умолчанию `http://127.0.0.1:8080/v1`) |
-| `--model NAME` | `host`, модель | имя модели в запросе; пусто — как решит сервер |
-| `--once FILE` | `guest`, модель | один запрос из JSON-файла и выход, без REPL |
+| `--model NAME` | модель | имя в запросе / в `GET /v1/models`; пусто — как решит сервер |
+| `--listen [HOST:PORT]` | `guest`, модель | OpenAI HTTP на loopback (по умолчанию `127.0.0.1:8081`) |
+| `--once FILE` | `guest`, модель | один запрос из JSON-файла и выход (не вместе с `--listen`) |
 | `--cells N` | модель | ячеек данных в снимке кодера |
 | `--proxy HOST:PORT` | `gate`/`guest --feed net` | локальный прокси, только `127.0.0.1` (по умолчанию `127.0.0.1:8079`) |
 | `--monitor HOST:PORT` | `gate`/`host` | страница статистики, только `127.0.0.1`; пусто — не поднимать |
@@ -150,6 +157,7 @@ python tools/test_heartbeat.py   # PING/PONG, молчание, возврат �
 python tools/test_duplex.py      # tx и rx двумя процессами через один слот
 python tools/test_gate.py        # прокси через буфер: listen/dial
 python tools/test_coder.py       # текст модели через буфер: host/guest
+python tools/test_model_listen.py # guest --listen: OpenAI /v1 поверх C1
 python tools/test_statcell.py    # служебная ячейка статистики гуеста
 python tools/test_monitor.py     # чтение слота без записи
 python tools/test_tune.py        # замер паузы повтора и рабочий запас
@@ -249,6 +257,7 @@ A: python tools/bench_speed.py --bulk --bulk-wait 60
 | `rdpconn/rx.py` | приёмник |
 | `rdpconn/gate.py` | HTTP-прокси через буфер: `listen`/`dial` |
 | `rdpconn/coder.py` | текст локальной модели через буфер: `host`/`guest` |
+| `rdpconn/model_listen.py` | guest `--listen`: OpenAI-совместимый HTTP поверх C1 |
 | `rdpconn/ends.py` | общий запуск `host`/`guest --feed model\|net` |
 | `rdpconn/statcell.py` | служебная ячейка статистики гуеста |
 | `rdpconn/monitor.py` | веб-страница статуса слота, только читает |

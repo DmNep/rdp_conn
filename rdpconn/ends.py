@@ -1,8 +1,8 @@
 """Хост снаружи сессии и гуест внутри. Один модуль, режим задаёт запуск.
 
-Модель: хост говорит с локальным сервером, гуест — с Cline построчным JSON.
-Интернет: хост выходит в сеть, гуест слушает только 127.0.0.1 и никого
-больше. Системный прокси не включается. Страница статистики — на хосте.
+Модель: хост говорит с локальным сервером; гуест — либо stdin JSON (патч Cline),
+либо OpenAI HTTP на --listen для любого клиента. Интернет: хост выходит в сеть,
+гуест слушает только 127.0.0.1. Системный прокси не включается. Страница — на хосте.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import argparse
 import sys
 import threading
 
-from . import app, coder, fileclip, fileshake, gate, monitor
+from . import app, coder, fileclip, fileshake, gate, model_listen, monitor
 from .statcell import FEED_MODEL, FEED_NET, PAGE, Picture, attach_guest
 
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
@@ -24,7 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Один конец канала. Запуск — либо модель, либо интернет, не оба.",
     )
     p.add_argument("--feed", choices=("model", "net"), required=True,
-                   help="model — локальная модель для Cline; net — интернет выбранным программам")
+                   help="model — локальная модель для клиентов; net — интернет выбранным программам")
     app.add_channel_args(p)
     for action in p._actions:
         if action.dest == "peer_id":
@@ -35,6 +35,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="имя модели в запросе; пусто — как решит сервер")
     p.add_argument("--once", default="",
                    help="гуест, модель: один запрос из JSON-файла и выход")
+    p.add_argument("--listen", nargs="?", const="127.0.0.1:8081", default=None,
+                   help="гуест, модель: OpenAI HTTP на loopback (по умолчанию 127.0.0.1:8081); "
+                        "без флага — stdin JSON для патча Cline")
     p.add_argument("--cells", type=int, default=coder.CELLS,
                    help=f"ячеек данных в снимке модели (по умолчанию {coder.CELLS})")
     p.add_argument("--proxy", default="127.0.0.1:8079",
@@ -66,10 +69,21 @@ def main(role: str, argv=None) -> int:
     if args.drop and args.feed == "net":
         app.warn("папка (--drop) пока только для feed=model, игнорирую")
         args.drop = ""
+    if args.listen and args.feed != "model":
+        app.warn("--listen только с --feed model, игнорирую")
+        args.listen = None
+    if args.listen and role != "guest":
+        app.warn("--listen только у guest, игнорирую")
+        args.listen = None
+    if args.listen and args.once:
+        app.warn("--listen и --once вместе не использую")
+        return 2
     if role == "guest" and args.feed == "model" and not coder.claim_guest():
         app.warn("кодер уже в сессии")
         return 0
-    if role == "guest" and args.feed == "model":
+    # watch_parent — для stdin/Cline: процесс умрёт вместе с родителем.
+    # При --listen гостя держит оператор или служба, родителя не сторожим.
+    if role == "guest" and args.feed == "model" and not args.listen:
         coder.watch_parent()
     # guest+model уже защищён выше claim_guest() (кооперативная пересдача
     # Cline, не отказ оператора) -- отдельный лок здесь был бы вторым,
@@ -138,10 +152,20 @@ def _model(role: str, args, channel, talk) -> int:
             link.idle_slice = watcher.next_retry_in
 
         def complete(messages):
-            yield from coder.iter_llama(args.upstream, args.model, messages, timeout=max(wait, 30))
+            model = getattr(link, "request_model", "") or args.model
+            yield from coder.iter_llama(
+                args.upstream, model, messages, timeout=max(wait, 30),
+                tools=getattr(link, "request_tools", None),
+                extra=getattr(link, "request_extra", None),
+            )
 
         coder.serve(link, complete)
         return 0
+    if args.listen:
+        if watcher is not None:
+            app.warn("--drop с --listen пока не поддерживаю, папку игнорирую")
+        host, port = model_listen.parse_listen(args.listen)
+        return model_listen.serve(link, host, port, model_name=args.model)
     if watcher is None:
         return coder.guest_loop(link, args.once or None)
     return _guest_with_drop(link, args.once or None, watcher)

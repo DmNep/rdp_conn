@@ -165,6 +165,12 @@ class Link:
         # протокола в том же слоте (F1, DropWatcher из ends.py). None — никто
         # не подписался, поведение не отличается от версии без этого крючка.
         self.on_tick = None
+        # Имя модели из последнего разобранного запроса гостя (поле "model").
+        self.request_model = ""
+        # tools из последнего запроса (--listen / OpenAI clients вроде Volya).
+        self.request_tools = None
+        # Прочие поля chat/completions (reasoning_effort, max_tokens, …).
+        self.request_extra = None
         # Сколько ждать в простое, если on_tick просит заглянуть раньше
         # пяти секунд (повтор FILE_DONE у DropWatcher). None — как было, 5 с.
         self.idle_slice = None
@@ -251,6 +257,7 @@ class Link:
             system=len(system),
             system_hash=_digest(system) if system else "",
             users=_users(obj),
+            body_keys=sorted(obj.keys()) if isinstance(obj, dict) else [],
         )
 
     def write_reply(self, kind: str, text: str, final: bool) -> None:
@@ -390,12 +397,25 @@ class Link:
             global _TURN
             _TURN += 1
             system = obj.get("system") or ""
+            # Имя модели с гостя (--listen / клиент OpenAI): host подхватит
+            # в complete() через link.request_model, если --model на хосте пуст
+            # или клиент прислал своё.
+            self.request_model = (obj.get("model") or "") if isinstance(obj, dict) else ""
+            self.request_tools = obj.get("tools") if isinstance(obj, dict) else None
+            # Всё кроме каркаса запроса — extras для iter_llama (effort, max_tokens…).
+            _core = {"system", "messages", "model", "tools"}
+            self.request_extra = (
+                {k: v for k, v in obj.items() if k not in _core and v is not None}
+                if isinstance(obj, dict) else None
+            ) or None
             trace(
                 "host-unpacked-request",
                 plain=len(blob),
                 system=len(system),
                 system_hash=_digest(system) if system else "",
                 users=_users(obj),
+                tools=len(self.request_tools or []),
+                body_keys=sorted(obj.keys()) if isinstance(obj, dict) else [],
             )
             return obj
 
@@ -443,12 +463,25 @@ def messages_of(obj: dict) -> list[dict]:
     return messages
 
 
-def iter_llama(upstream: str, model: str, messages: list[dict], timeout: float):
-    """Поток кусков (kind, text) с локального OpenAI-совместимого сервера."""
+def iter_llama(upstream: str, model: str, messages: list[dict], timeout: float,
+               tools=None, extra=None):
+    """Поток кусков (kind, text) с локального OpenAI-совместимого сервера.
+
+    kind ``tool`` — один JSON OpenAI tool_call (после накопления аргументов).
+    ``extra`` — поля клиента (reasoning_effort, max_tokens, temperature, …).
+    """
     url = upstream.rstrip("/") + "/chat/completions"
     payload = {"messages": messages, "stream": True, "temperature": 0.2}
     if model:
         payload["model"] = model
+    if tools:
+        payload["tools"] = tools
+    if extra:
+        # Клиентский temperature перекрывает дефолт 0.2; stream всегда True.
+        for key, value in extra.items():
+            if key in ("messages", "stream", "model", "tools") or value is None:
+                continue
+            payload[key] = value
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -458,6 +491,7 @@ def iter_llama(upstream: str, model: str, messages: list[dict], timeout: float):
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.URLError as exc:
         raise CoderError(f"локальная модель не ответила: {exc}") from exc
+    calls: dict[int, dict] = {}
     with resp:
         for raw in resp:
             line = raw.decode("utf-8", "replace").strip()
@@ -465,7 +499,7 @@ def iter_llama(upstream: str, model: str, messages: list[dict], timeout: float):
                 continue
             blob = line[5:].strip()
             if blob == "[DONE]":
-                return
+                break
             try:
                 obj = json.loads(blob)
             except json.JSONDecodeError:
@@ -477,6 +511,24 @@ def iter_llama(upstream: str, model: str, messages: list[dict], timeout: float):
             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
             if reasoning:
                 yield "reasoning", reasoning
+            for tc in delta.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                idx = int(tc.get("index") or 0)
+                slot = calls.setdefault(idx, {"id": "", "name": "", "args": ""})
+                slot["id"] = tc.get("id") or slot["id"]
+                fn = tc.get("function") or {}
+                if isinstance(fn, dict):
+                    slot["name"] = fn.get("name") or slot["name"]
+                    slot["args"] += fn.get("arguments") or ""
+    for idx in sorted(calls):
+        slot = calls[idx]
+        yield "tool", json.dumps({
+            "index": idx,
+            "id": slot["id"] or f"call_{idx}",
+            "type": "function",
+            "function": {"name": slot["name"], "arguments": slot["args"]},
+        }, ensure_ascii=False)
 
 
 def serve(link: Link, complete, once: bool = False) -> None:
@@ -536,6 +588,16 @@ def serve(link: Link, complete, once: bool = False) -> None:
 
             try:
                 for kind, text in complete(messages_of(req)):
+                    # tool-куски нельзя склеивать: это отдельные JSON, json.loads
+                    # на госте падает с Extra data и tool_calls пропадают из SSE.
+                    # Предыдущий tool уходит промежуточным кадром; последний —
+                    # финальным flush(True) после цикла.
+                    if kind == "tool":
+                        if pending:
+                            flush(False)
+                        kind_now = kind
+                        pending = [text]
+                        continue
                     if kind != kind_now and pending:
                         flush(False)
                     kind_now = kind
@@ -656,17 +718,26 @@ def build_parser() -> argparse.ArgumentParser:
                    help="имя модели в запросе; пусто — как решит сервер")
     p.add_argument("--once", default="",
                    help="guest: один запрос из JSON-файла и выход")
+    p.add_argument("--listen", nargs="?", const="127.0.0.1:8081", default=None,
+                   help="guest: OpenAI HTTP на loopback (по умолчанию 127.0.0.1:8081); "
+                        "без флага — stdin JSON")
     p.add_argument("--cells", type=int, default=CELLS,
                    help=f"ячеек в одном снимке (по умолчанию {CELLS})")
     return p
 
 
 def main(argv=None) -> int:
+    from . import model_listen
+
     args = build_parser().parse_args(argv)
+    if args.mode == "guest" and args.listen and args.once:
+        app.warn("--listen и --once вместе не использую")
+        return 2
     if args.mode == "guest" and not claim_guest():
         app.warn("кодер уже в сессии")
         return 0
-    if args.mode == "guest":
+    # watch_parent только для stdin/Cline: при --listen процесс держит оператор.
+    if args.mode == "guest" and not args.listen:
         watch_parent()
     role = "coder-host" if args.mode == "host" else None
     try:
@@ -688,9 +759,17 @@ def main(argv=None) -> int:
             app.say(f"кодер здесь, модель {args.upstream}")
 
             def complete(messages):
-                yield from iter_llama(args.upstream, args.model, messages, timeout=max(wait, 30))
+                model = getattr(link, "request_model", "") or args.model
+                yield from iter_llama(
+                    args.upstream, model, messages, timeout=max(wait, 30),
+                    tools=getattr(link, "request_tools", None),
+                    extra=getattr(link, "request_extra", None),
+                )
 
             serve(link, complete)
+        elif args.listen:
+            host, port = model_listen.parse_listen(args.listen)
+            return model_listen.serve(link, host, port, model_name=args.model)
         else:
             return guest_loop(link, args.once or None)
     except KeyboardInterrupt:
