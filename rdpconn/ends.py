@@ -42,6 +42,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"ячеек данных в снимке модели (по умолчанию {coder.CELLS})")
     p.add_argument("--proxy", default="127.0.0.1:8079",
                    help="гуест, интернет: локальный прокси (только 127.0.0.1)")
+    p.add_argument("--allow-host", action="append", default=[],
+                   help="гуест, интернет: ещё хост в белый список прокси. "
+                        "Точное имя, либо .example.com / *.example.com. Можно повторять")
     p.add_argument("--monitor", default=None,
                    help="хост: страница, по умолчанию 127.0.0.1:8078. Пусто — не поднимать")
     p.add_argument("--drop", default="",
@@ -78,6 +81,12 @@ def main(role: str, argv=None) -> int:
     if args.listen and args.once:
         app.warn("--listen и --once вместе не использую")
         return 2
+    try:
+        allow = gate.listen_allow(
+            args.allow_host, enabled=role == "guest" and args.feed == "net")
+    except ValueError as exc:
+        app.warn(str(exc))
+        return 2
     if role == "guest" and args.feed == "model" and not coder.claim_guest():
         app.warn("кодер уже в сессии")
         return 0
@@ -110,7 +119,7 @@ def main(role: str, argv=None) -> int:
     try:
         if args.feed == "model":
             return _model(role, args, channel, talk)
-        return _net(role, args, channel, talk)
+        return _net(role, args, channel, talk, allow)
     except KeyboardInterrupt:
         app.say("")
     finally:
@@ -216,7 +225,7 @@ def _guest_with_drop(link, once_path, watcher) -> int:
         stop.set()
 
 
-def _net(role: str, args, channel, talk) -> int:
+def _net(role: str, args, channel, talk, allow=()) -> int:
     wait = args.wait
     store = getattr(channel.transport, "_store", None)
     if store is not None and store.__class__.__name__ == "WindowsClipboard" and wait < 8:
@@ -232,7 +241,7 @@ def _net(role: str, args, channel, talk) -> int:
         app.warn(f"прокси {host} снаружи сессии не слушаю, только 127.0.0.1")
         return 2
     app.warn(f"гуест, интернет: прокси {host}:{port}, системный прокси не трогаю")
-    gate.listen_loop(channel.transport, host, port, stop, wait, None)
+    gate.listen_loop(channel.transport, host, port, stop, wait, None, allow)
     return 0
 
 

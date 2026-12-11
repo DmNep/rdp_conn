@@ -1974,7 +1974,7 @@ def _parse_request(head: bytes, rest: bytes):
     return "http", parts.hostname, port, rewritten, b""
 
 
-def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float, on_tick=None):
+def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float, on_tick=None, allow=()):
     """Ждать снимок и при этом принимать новые соединения прокси.
 
     Нового клиента не держим до конца ожидания: иначе VS Code не дожидается
@@ -1994,7 +1994,7 @@ def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float, 
     }
     tail_since: float | None = None
     while True:
-        nxt = _accept(srv, pipes, nxt)
+        nxt = _accept(srv, pipes, nxt, allow)
         pump(pipes, dial=False)
         # Проверка потери идёт здесь, а не только после выхода из ожидания:
         # иначе при долгой тишине (бэкофф до 60 с) потеря не видна вовсе.
@@ -2025,16 +2025,70 @@ def _wait_reply(transport, srv, pipes: dict[int, Pipe], nxt: int, total: float, 
     return nxt, frames, fresh
 
 
-def _tunnel_host(host: str) -> bool:
-    """В слот идут только Кода и локальные проверки.
+def _compile_allow(items) -> tuple[frozenset[str], frozenset[str]]:
+    """Точные имена и суффиксы с ведущей точкой.
+
+    `.example.com` и `*.example.com` — сам домен и поддомены, как у kodacode.ru.
+    Имя без точки в начале — только этот хост.
+    """
+    exact: set[str] = set()
+    suffixes: set[str] = set()
+    for raw in items:
+        name = str(raw).strip().lower().rstrip(".")
+        if name.startswith("*."):
+            name = name[1:]
+        if not name or name in {".", "*"} or any(ch in name for ch in " \t/\\@:|"):
+            raise ValueError(f"--allow-host: не понял {raw!r}")
+        if name.startswith("."):
+            if not name[1:] or name[1] == ".":
+                raise ValueError(f"--allow-host: не понял {raw!r}")
+            suffixes.add(name)
+            continue
+        if "*" in name:
+            raise ValueError(f"--allow-host: не понял {raw!r}")
+        exact.add(name)
+    return frozenset(exact), frozenset(suffixes)
+
+
+def listen_allow(items, *, enabled: bool) -> tuple[frozenset[str], frozenset[str]]:
+    """Список для стороны, которая слушает прокси. Пустой — только встроенный."""
+    if items and not enabled:
+        raise ValueError(
+            "--allow-host ставится там, где слушает прокси: "
+            "gate listen или guest --feed net"
+        )
+    return _compile_allow(items or [])
+
+
+def _allow_text(allow) -> str:
+    exact, suffixes = allow
+    return ", ".join(sorted(suffixes) + sorted(exact))
+
+
+def _tunnel_host(host: str, allow=()) -> bool:
+    """В слот идут Кода, локальные проверки и то, что дали --allow-host.
 
     Иначе VS Code тащит через буфер cdn, телеметрию и github, и проверка
-    «Кода онлайн» не успевает за свой таймер.
+    «Кода онлайн» не успевает за свой таймер. Чужой домен в список по
+    умолчанию не кладётся: его добавляют флагом на listen.
     """
     name = host.lower().rstrip(".")
     if name in ("localhost", "127.0.0.1"):
         return True
-    return name == "kodacode.ru" or name.endswith(".kodacode.ru")
+    if name == "kodacode.ru" or name.endswith(".kodacode.ru"):
+        return True
+    if not allow:
+        return False
+    exact, suffixes = allow
+    if name in exact:
+        return True
+    for suffix in suffixes:
+        if name == suffix[1:] or name.endswith(suffix):
+            return True
+    return False
+
+
+_HOST_DENIED = b"host not allowed\n"
 
 
 def _make_room(pipes: dict[int, Pipe], host: str) -> bool:
@@ -2064,7 +2118,7 @@ def _make_room(pipes: dict[int, Pipe], host: str) -> bool:
     return len(_live(pipes)) < MAX_STREAMS
 
 
-def _accept(srv: socket.socket, pipes: dict[int, Pipe], nxt: int) -> int:
+def _accept(srv: socket.socket, pipes: dict[int, Pipe], nxt: int, allow=()) -> int:
     try:
         conn, _addr = srv.accept()
     except BlockingIOError:
@@ -2090,9 +2144,15 @@ def _accept(srv: socket.socket, pipes: dict[int, Pipe], nxt: int) -> int:
         conn.close()
         return nxt
     mode, host, port, initial, early = parsed
-    if not _tunnel_host(host):
+    if not _tunnel_host(host, allow):
         try:
-            conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            body = _HOST_DENIED
+            conn.sendall(
+                b"HTTP/1.1 403 Forbidden\r\n"
+                b"Content-Type: text/plain; charset=utf-8\r\n"
+                b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+                b"Connection: close\r\n\r\n" + body
+            )
         except OSError:
             pass
         conn.close()
@@ -2117,7 +2177,7 @@ def _accept(srv: socket.socket, pipes: dict[int, Pipe], nxt: int) -> int:
 
 
 def listen_loop(transport, proxy_host: str, proxy_port: int, stop, wait: float,
-                 face: monitor.Face | None = None) -> None:
+                 face: monitor.Face | None = None, allow=()) -> None:
     from .statcell import FEED_NET, attach_guest
     attach_guest(transport, FEED_NET)
     monitor.bind(face)
@@ -2128,6 +2188,8 @@ def listen_loop(transport, proxy_host: str, proxy_port: int, stop, wait: float,
     srv.listen(8)
     srv.setblocking(False)
     app.say(f"прокси http://{proxy_host}:{proxy_port}")
+    if allow and _allow_text(allow):
+        app.say(f"дополнительно пускаю: {_allow_text(allow)}")
     pipes: dict[int, Pipe] = {}
     seq = app.SeqCounter(1)
     bias = Bias()
@@ -2143,7 +2205,7 @@ def listen_loop(transport, proxy_host: str, proxy_port: int, stop, wait: float,
     chronic_warned = False
     try:
         while not stop.is_set():
-            nxt = _accept(srv, pipes, nxt)
+            nxt = _accept(srv, pipes, nxt, allow)
             pump(pipes, dial=False)
             if _bulk_round(transport, pipes, seq, dial=False):
                 continue
@@ -2197,7 +2259,7 @@ def listen_loop(transport, proxy_host: str, proxy_port: int, stop, wait: float,
             if _file_ack_held(transport):
                 wait_for = min(silence_wait, _FILE_ACK_REPEAT_S)
             nxt, reply, fresh = _wait_reply(transport, srv, pipes, nxt, wait_for,
-                                            on_tick=lambda: ceiling.observe(pipes))
+                                            on_tick=lambda: ceiling.observe(pipes), allow=allow)
             if not reply:
                 if _file_ack_held(transport) and wait_for < silence_wait:
                     continue
@@ -2277,11 +2339,20 @@ def build_parser() -> argparse.ArgumentParser:
                    help="адрес локального прокси для listen (по умолчанию 127.0.0.1:8079)")
     p.add_argument("--monitor", default="",
                    help="страница на этой машине, например 127.0.0.1:8078. Пусто — выключено")
+    p.add_argument("--allow-host", action="append", default=[],
+                   help="listen: ещё хост в белый список. Точное имя, либо суффикс "
+                        ".example.com / *.example.com (сам домен и поддомены). "
+                        "Можно повторять. localhost и *.kodacode.ru пускаются и так")
     return p
 
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        allow = listen_allow(args.allow_host, enabled=args.mode == "listen")
+    except ValueError as exc:
+        app.warn(str(exc))
+        return 2
     try:
         channel = app.open_channel(args, role=f"gate-{args.mode}")
     except app.UsageError as exc:
@@ -2300,7 +2371,7 @@ def main(argv=None) -> int:
             dial_loop(channel.transport, stop, args.wait, face)
         else:
             host, _, port_s = args.proxy.rpartition(":")
-            listen_loop(channel.transport, host or "127.0.0.1", int(port_s), stop, args.wait, face)
+            listen_loop(channel.transport, host or "127.0.0.1", int(port_s), stop, args.wait, face, allow)
     except KeyboardInterrupt:
         stop.set()
         app.say("")

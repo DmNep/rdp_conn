@@ -152,7 +152,81 @@ def read_until(sock: socket.socket, needle: bytes) -> bytes:
     return buf
 
 
+def _read_http(client: socket.socket, deadline: float) -> bytes:
+    client.setblocking(False)
+    got = b""
+    while time.monotonic() < deadline and b"\r\n\r\n" not in got:
+        try:
+            chunk = client.recv(4096)
+        except BlockingIOError:
+            time.sleep(0.01)
+            continue
+        if not chunk:
+            break
+        got += chunk
+    return got
+
+
+def _offer(request: bytes, allow=()) -> tuple[bytes, dict]:
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.setblocking(False)
+    pipes: dict = {}
+    client = socket.create_connection(srv.getsockname(), timeout=2)
+    try:
+        client.sendall(request)
+        time.sleep(0.05)
+        gate._accept(srv, pipes, 1, allow)
+        body = b"" if pipes else _read_http(client, time.monotonic() + 1)
+        return body, pipes
+    finally:
+        client.close()
+        srv.close()
+        for pipe in pipes.values():
+            if pipe.sock is not None:
+                pipe.sock.close()
+
+
+def allow_hosts() -> None:
+    print("=== 0. belyi spisok i 403 ===")
+    built = gate.listen_allow([], enabled=True)
+    check("koda bez flaga", gate._tunnel_host("api.kodacode.ru", built))
+    check("github bez flaga net", not gate._tunnel_host("github.com", built))
+    extra = gate.listen_allow(
+        [".citydrive.tech", "*.apps.example", "one.example"], enabled=True)
+    check("apex citydrive", gate._tunnel_host("citydrive.tech", extra))
+    check("poddomen citydrive", gate._tunnel_host("litellm.apps.citydrive.tech", extra))
+    check("chuzhoi suffix net", not gate._tunnel_host("notcitydrive.tech", extra))
+    check("tochnyi one.example", gate._tunnel_host("one.example", extra))
+    check("sosed two.example net", not gate._tunnel_host("two.example", extra))
+    check("*.apps.example", gate._tunnel_host("a.apps.example", extra))
+    try:
+        gate.listen_allow(["*"], enabled=True)
+        check("zvezda otklonena", False)
+    except ValueError:
+        check("zvezda otklonena", True)
+    try:
+        gate.listen_allow([".citydrive.tech"], enabled=False)
+        check("flag ne na listen", False)
+    except ValueError:
+        check("flag ne na listen", True)
+
+    denied, pipes = _offer(b"CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
+    check("403 s prichinoi",
+          denied.startswith(b"HTTP/1.1 403") and b"host not allowed" in denied and not pipes,
+          denied.split(b"\r\n")[0].decode("ascii", "replace"))
+    opened, pipes = _offer(
+        b"CONNECT litellm.apps.citydrive.tech:443 HTTP/1.1\r\nHost: litellm.apps.citydrive.tech:443\r\n\r\n",
+        extra,
+    )
+    host = pipes[1].target[0] if pipes else ""
+    check("citydrive prinyat", host == "litellm.apps.citydrive.tech" and not opened.startswith(b"HTTP/1.1 403"),
+          host or opened[:40])
+
+
 def main() -> int:
+    allow_hosts()
     print("=== 1. GET cherez proksi ===")
     origin = start_server()
     stop, proxy, dial, listen, threads = start_gate()
