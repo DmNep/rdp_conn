@@ -2,6 +2,8 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+[Статья на Хабре](https://habr.com/ru/articles/1119124/)
+
 Канал управления между двумя Windows-машинами через **буфер обмена RDP**.
 
 Нужен ровно тогда, когда между машинами остался только RDP. Проверялось на
