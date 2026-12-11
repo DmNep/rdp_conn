@@ -184,6 +184,12 @@ SEND_WAIT_S = 30.0
 # уже не расходится. После исчерпания пишем как есть: потерять свой кадр
 # хуже, чем на миг затереть чужой, — ретрансляция протокола это лечит.
 PUBLISH_TRIES = 3
+# OpenClipboard у WindowsClipboard ждёт 12×20 мс: столько держит человек
+# с коротким копированием. Редиректор RDP держит слот дольше, и эти 240 мс
+# запись не спасают. Неоткрывшийся write — потерянная попытка, не конец
+# процесса: пауза между попытками длиннее 20 мс, бюджет на одну публикацию.
+_WRITE_BUSY_WAIT_S = 0.25
+_WRITE_BUSY_TRIES = 8
 
 
 def snapshot_pieces(payload: bytes) -> list[bytes]:
@@ -1473,6 +1479,7 @@ class ClipboardTransport:
         merged = self._merge(mine, {})
         landed = False
         text_in = None
+        busy_left = _WRITE_BUSY_TRIES
         for _attempt in range(PUBLISH_TRIES):
             # Пауза до чтения слота, не после: за время сна собеседник мог
             # записать, и номер для проверки перед записью должен быть свежим.
@@ -1522,7 +1529,23 @@ class ClipboardTransport:
             from . import app as _app
             _app.trace("gate-clip-publish-write", peer=self.peer_id, length=len(merged),
                       attempt=_attempt)
-            self._store.write(merged)
+            wrote = False
+            while True:
+                try:
+                    self._store.write(merged)
+                    wrote = True
+                    break
+                except ClipboardError as exc:
+                    # Тот же класс, что гонка номера снимка: слот занят,
+                    # публикация ещё жива. Исключение отсюда роняло dialer.
+                    _app.trace("gate-clip-publish-write-busy", peer=self.peer_id,
+                               attempt=_attempt, error=str(exc))
+                    busy_left -= 1
+                    if busy_left <= 0:
+                        break
+                    time.sleep(_WRITE_BUSY_WAIT_S)
+            if not wrote:
+                break
             self._last_write_at = time.monotonic()
             self._note_local_write(merged)
             if text_in == self._human_released_text:
@@ -1543,11 +1566,16 @@ class ClipboardTransport:
                       visible=visible)
             if visible:
                 break
-        else:
-            if not landed and not self._write_held() and not self._refuse_human(text_in):
-                from . import app as _app
-                _app.trace("gate-clip-publish-write-fallback", peer=self.peer_id, length=len(merged))
+        if not landed and not self._write_held() and not self._refuse_human(text_in):
+            from . import app as _app
+            _app.trace("gate-clip-publish-write-fallback", peer=self.peer_id, length=len(merged))
+            try:
                 self._store.write(merged)
+            except ClipboardError as exc:
+                _app.trace("gate-clip-publish-write-busy", peer=self.peer_id,
+                           attempt="fallback", error=str(exc))
+                _app.warn("?? буфер занят, запись не легла")
+            else:
                 self._last_write_at = time.monotonic()
                 self._note_local_write(merged)
                 if text_in == self._human_released_text:

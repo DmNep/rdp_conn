@@ -605,6 +605,74 @@ check("svezhij snimok povtorom ne prinimaetsya", rx._accept(last) == [])
 check("ne prinyatye yachejki v slote", rx._unseen_foreign(last) == {})
 rx.close()
 
+print("=== 15. zanyatyi bufer na zapisi ne ronyaet protsess ===")
+cb.MemoryClipboard.reset()
+
+
+class BusyWrite:
+    def __init__(self):
+        self.inner = cb.MemoryClipboard()
+        self.fails = 0
+        self.writes = 0
+
+    def seq(self):
+        return self.inner.seq()
+
+    def read(self):
+        return self.inner.read()
+
+    def write(self, text):
+        self.writes += 1
+        if self.fails:
+            self.fails -= 1
+            raise cb.ClipboardError("OpenClipboard не открылся")
+        self.inner.write(text)
+
+
+old_wait, old_tries = cb._WRITE_BUSY_WAIT_S, cb._WRITE_BUSY_TRIES
+cb._WRITE_BUSY_WAIT_S = 0.01
+cb._WRITE_BUSY_TRIES = 3
+try:
+    store = BusyWrite()
+    store.fails = 1
+    writer = cb.ClipboardTransport(store, peer_id="A")
+    reader = cb.ClipboardTransport(store, peer_id="B")
+    writer.send(cases[2][1])
+    got = reader.receive(timeout=0.2)
+    check("povtor posle zanyatogo bufera doshel", got == cases[2][1], f"got={got!r}")
+    check("bylo bolshe odnoi zapisi", store.writes > 1, f"writes={store.writes}")
+    writer.close(); reader.close()
+
+    cb.MemoryClipboard.reset()
+    stuck = BusyWrite()
+    stuck.fails = 100
+    survivor = cb.ClipboardTransport(stuck, peer_id="A")
+    try:
+        survivor.send(cases[2][1])
+        check("vechno zanyatyi bufer ne ronyaet send", True)
+    except cb.ClipboardError as exc:
+        check("vechno zanyatyi bufer ne ronyaet send", False, str(exc))
+    check("zapis pytalis neskolko raz", stuck.writes == cb._WRITE_BUSY_TRIES + 1,
+          f"writes={stuck.writes}")
+    survivor.close()
+finally:
+    cb._WRITE_BUSY_WAIT_S = old_wait
+    cb._WRITE_BUSY_TRIES = old_tries
+
+print("=== 16. potoki i teplyi prostoi iz okruzheniya ===")
+import subprocess
+probe = subprocess.run(
+    [sys.executable, "-c",
+     "import os; os.environ['RDPCONN_GATE_STREAMS']='6'; "
+     "os.environ['RDPCONN_GATE_WARM_S']='20'; "
+     "from rdpconn.gate import MAX_STREAMS, _WARM_S; "
+     "print(MAX_STREAMS, _WARM_S)"],
+    cwd=ROOT, capture_output=True, text=True,
+)
+line = (probe.stdout or "").strip()
+check("RDPCONN_GATE_STREAMS i WARM_S", probe.returncode == 0 and line == "6 20.0",
+      line or (probe.stderr or "")[-200:])
+
 print()
 print("RESULT:", "FAIL\n  - " + "\n  - ".join(fails) if fails else "ALL GREEN")
 sys.exit(1 if fails else 0)
